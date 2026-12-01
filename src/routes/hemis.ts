@@ -1438,37 +1438,96 @@ async function hemisOAuthAccessToken(role: OAuthRole, code: string, redirectUri:
   // qaytganda bu ham HEMIS'ni "zarba" bilan portlatmasligi kerak. Shu bilan
   // bitta umumiy chegara (MAX_CONCURRENT_HEMIS_LOGIN) HEMIS'ga yuboriladigan
   // BARCHA autentifikatsiya turdagi so'rovlarni birga tekislaydi.
-  const release = await acquireHemisLoginSlot()
-  try {
-    const { data } = await axios.post(tokenUrl, body.toString(), { headers, timeout: HEMIS_TIMEOUT_MS })
-    const payload = asRecord(asRecord(data).data || data)
-    const accessToken = textValue(payload.access_token, payload.token)
-    if (!accessToken) {
-      // Semgrep: data — HEMIS'ning o'z javobi, ichki xato obyektiga biriktiriladi; mijozga faqat xabar matni qaytadi.
-      throw Object.assign(new Error("HEMIS OAuth access token qaytmadi"), { data }) // nosemgrep
-    }
+  //
+  // Vaqtinchalik xatolarda (429, 502/503/504, ulanish uzilishi) bir necha
+  // marta qayta urinadi: kod faqat HEMIS uni qabul qilib ishlagandagina
+  // "yonadi", demak qayta urinish hech qachon yomonlashtirmaydi — eng yomoni
+  // invalid_grant ("kod ishlatilgan") qaytadi va o'sha aniq xabar ko'rsatiladi.
+  // Ilgari HAR QANDAY xato "Client ID/redirect URL mos emas" deb ko'rsatilardi —
+  // sozlama to'g'ri bo'lsa ham (o'sha talaba 5-6-urinishda kirib ketardi).
+  for (let attempt = 1; ; attempt++) {
+    const startedAt = Date.now()
+    let retryDelayMs = 0
+    const release = await acquireHemisLoginSlot()
+    try {
+      const { data } = await axios.post(tokenUrl, body.toString(), { headers, timeout: HEMIS_TIMEOUT_MS })
+      const payload = asRecord(asRecord(data).data || data)
+      const accessToken = textValue(payload.access_token, payload.token)
+      if (!accessToken) {
+        // Semgrep: data — HEMIS'ning o'z javobi, ichki xato obyektiga biriktiriladi; mijozga faqat xabar matni qaytadi.
+        throw Object.assign(new Error("HEMIS OAuth access token qaytmadi"), { data }) // nosemgrep
+      }
+      if (attempt > 1) console.log(`[HEMIS oauth token] role=${role} ${attempt}-urinishda muvaffaqiyatli`)
 
-    return {
-      oauthBase,
-      accessToken,
-      refreshToken: textValue(payload.refresh_token),
-      expiresIn: numberValue(payload.expires_in),
+      return {
+        oauthBase,
+        accessToken,
+        refreshToken: textValue(payload.refresh_token),
+        expiresIn: numberValue(payload.expires_in),
+      }
+    } catch (err) {
+      const e = err as AxiosError<{ error?: string; error_description?: string; message?: string; hint?: string }>
+      const status = e?.response?.status
+      const oauthError = textValue(e?.response?.data?.error, e?.response?.data?.message)
+      const oauthDescription = textValue(e?.response?.data?.error_description, e?.response?.data?.hint)
+      const detail = `${status ?? e?.code ?? "no-status"} ${[oauthError, oauthDescription].filter(Boolean).join(" - ") || extractMessage(err)}`
+      const kind = classifyOAuthTokenError(err)
+      const retryable = kind === "hemis_busy" || (kind === "hemis_unavailable" && isRetryableNetworkError(err))
+      console.warn(
+        `[HEMIS oauth token debug] role=${role} attempt=${attempt} kind=${kind} url=${tokenUrl} status=${status} code=${e?.code ?? "-"} ms=${Date.now() - startedAt} fullResponseData=${JSON.stringify(e?.response?.data)}`
+      )
+      if (!retryable || attempt >= OAUTH_TOKEN_MAX_ATTEMPTS) {
+        throw new HemisOAuthTokenError(kind, OAUTH_TOKEN_ERROR_MESSAGES[kind], [detail])
+      }
+      const retryAfterMs = Math.min((getRetryAfterSeconds(err) ?? 0) * 1000, 5_000)
+      retryDelayMs = Math.max(retryAfterMs, attempt * 1_500)
+    } finally {
+      release()
     }
-  } catch (err) {
-    const e = err as AxiosError<{ error?: string; error_description?: string; message?: string; hint?: string }>
-    const oauthError = textValue(e?.response?.data?.error, e?.response?.data?.message)
-    const oauthDescription = textValue(e?.response?.data?.error_description, e?.response?.data?.hint)
-    const detail = `${e?.response?.status ?? "no-status"} ${[oauthError, oauthDescription].filter(Boolean).join(" - ") || extractMessage(err)}`
-    console.warn(
-      `[HEMIS oauth token debug] url=${tokenUrl} status=${e?.response?.status} fullResponseData=${JSON.stringify(e?.response?.data)}`
-    )
-    throw Object.assign(
-      new Error("HEMIS OAuth client authentication failed. Client ID/client code yoki OAuth redirect URL HEMISdagi klient sozlamasiga mos emas"),
-      { details: [detail] }
-    )
-  } finally {
-    release()
+    // Navbat o'rni bo'shatilgandan keyin kutiladi — boshqalarni to'sib turmaydi
+    await new Promise((r) => setTimeout(r, retryDelayMs))
   }
+}
+
+const OAUTH_TOKEN_MAX_ATTEMPTS = 3
+
+/** Token almashinuvi xatosining turi — `error` parametri sifatida frontendga
+ *  boradi, u yerda har biri o'z tarjima qilingan matni bilan ko'rsatiladi. */
+type OAuthTokenErrorKind = "oauth_client_mismatch" | "oauth_code_invalid" | "hemis_busy" | "hemis_unavailable"
+
+const OAUTH_TOKEN_ERROR_MESSAGES: Record<OAuthTokenErrorKind, string> = {
+  oauth_client_mismatch: "HEMIS OAuth client authentication failed. Client ID/client code yoki OAuth redirect URL HEMISdagi klient sozlamasiga mos emas",
+  oauth_code_invalid: "HEMIS kirish kodi eskirgan yoki allaqachon ishlatilgan. Qaytadan kiring",
+  hemis_busy: "HEMIS hozir juda ko'p so'rov qabul qilmoqda. Bir oz kutib, qaytadan kiring",
+  hemis_unavailable: "HEMIS serveri javob bermadi. Bir oz kutib, qaytadan kiring",
+}
+
+class HemisOAuthTokenError extends Error {
+  constructor(public kind: OAuthTokenErrorKind, message: string, public details: string[]) {
+    super(message)
+  }
+}
+
+function classifyOAuthTokenError(err: unknown): OAuthTokenErrorKind {
+  const e = err as AxiosError<{ error?: string; message?: string; error_description?: string; hint?: string }>
+  const status = e?.response?.status
+  const oauthError = String(e?.response?.data?.error ?? "").toLowerCase()
+  const text = `${e?.response?.data?.message ?? ""} ${e?.response?.data?.error_description ?? ""} ${e?.response?.data?.hint ?? ""}`.toLowerCase()
+  if (isRateLimitedError(err)) return "hemis_busy"
+  if (oauthError === "invalid_client" || oauthError === "unauthorized_client" || status === 401) return "oauth_client_mismatch"
+  if (oauthError === "invalid_grant" || /revoked|expired|decrypt|invalid.*code|code.*invalid/.test(text)) return "oauth_code_invalid"
+  if (!e?.response || (status !== undefined && status >= 500)) return "hemis_unavailable"
+  // Boshqa 4xx (masalan invalid_request: redirect_uri) — sozlama bilan bog'liq
+  return "oauth_client_mismatch"
+}
+
+/** Kod HEMIS'ga yetib bormagan yoki gateway qaytargan xatolar — qayta urinish xavfsiz.
+ *  Timeout (ECONNABORTED) bunga kirmaydi: HEMIS sekin bo'lsa yana 20 soniya kutish kerak emas. */
+function isRetryableNetworkError(err: unknown): boolean {
+  const e = err as AxiosError
+  const status = e?.response?.status
+  if (status === 502 || status === 503 || status === 504) return true
+  return !e?.response && ["ECONNRESET", "ECONNREFUSED", "EAI_AGAIN", "ENOTFOUND", "EPIPE"].includes(String(e?.code))
 }
 
 function oauthFieldsForRole(role: OAuthRole) {
@@ -3621,7 +3680,8 @@ router.post("/oauth/exchange/:role", async (req, res: Response) => {
       return
     }
     console.error("[HEMIS oauth exchange]", extractMessage(err), (err as AxiosError)?.response?.data)
-    callbackUrl.searchParams.set("error", "oauth_failed")
+    // Token almashinuvi xatosi — aniq turi (hemis_busy, oauth_code_invalid, ...)
+    callbackUrl.searchParams.set("error", err instanceof HemisOAuthTokenError ? err.kind : "oauth_failed")
     callbackUrl.searchParams.set("message", extractMessage(err, "HEMIS OAuth orqali kirishda xatolik"))
     const details = (err as { details?: unknown }).details
     if (Array.isArray(details) && details.length) {
