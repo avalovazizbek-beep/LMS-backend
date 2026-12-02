@@ -943,6 +943,110 @@ router.get("/content/:id/pptx-as-pdf", async (req: AuthRequest, res: Response): 
   serve()
 })
 
+/* ── Mobil ilova: PDF / taqdimot sahifalari rasm ko'rinishida ──────────────
+   Sayt PDF'ni brauzerda (pdf.js) sahifama-sahifa ko'rsatadi va hammasi
+   ko'rilgach "o'qildi" deb belgilaydi. Ilovada pdf.js yo'q — server sahifani
+   PNG qilib beradi (poppler: pdfinfo / pdftoppm), qoida sayt bilan bir xil.
+   PPTX/PPT avval pptx-as-pdf bilan bir xil LibreOffice konvertatsiyasidan o'tadi. */
+const PAGE_IMAGE_DPI = 110
+const pageCountCache = new Map<string, number>()
+
+function isPdfFile(file: { mimeType?: string | null; originalName?: string | null }): boolean {
+  return file.mimeType === "application/pdf" || /\.pdf$/i.test(file.originalName ?? "")
+}
+function isPptxFile(file: { mimeType?: string | null; originalName?: string | null }): boolean {
+  return (
+    file.mimeType === "application/vnd.ms-powerpoint" ||
+    file.mimeType === "application/vnd.openxmlformats-officedocument.presentationml.presentation" ||
+    /\.pptx?$/i.test(file.originalName ?? "")
+  )
+}
+
+/** Kontent uchun PDF yo'li: PDF bo'lsa o'zi, taqdimot bo'lsa konvertatsiya keshi. Boshqa tur — null */
+async function contentPdfPath(content: NonNullable<Awaited<ReturnType<typeof getTeacherContent>>>): Promise<string | null> {
+  if (!content.file) return null
+  const stored = storedFilePath(privateStorageRoot(), content.file.relativePath)
+  if (!stored || !fs.existsSync(stored)) return null // nosemgrep
+  if (isPdfFile(content.file)) return stored
+  if (!isPptxFile(content.file)) return null
+  const cacheDir = path.join(os.tmpdir(), "lms-pptx-pdf")
+  fs.mkdirSync(cacheDir, { recursive: true })
+  const pdfPath = path.join(cacheDir, `pptx_${content.id}.pdf`) // nosemgrep
+  if (fs.existsSync(pdfPath)) return pdfPath // nosemgrep
+  let job = pptxPdfJobs.get(content.id)
+  if (!job) {
+    job = convertWithLibreOffice(stored, "pdf", pdfPath).finally(() => pptxPdfJobs.delete(content.id))
+    pptxPdfJobs.set(content.id, job)
+  }
+  return (await job) ? pdfPath : null
+}
+
+/** Talaba / xodim shu kontent faylini ko'ra oladimi (pptx-as-pdf bilan bir xil shart) */
+async function canViewContentFile(user: AuthUser, content: NonNullable<Awaited<ReturnType<typeof getTeacherContent>>>): Promise<boolean> {
+  if (user.role === "employee") return employeeCanViewContent(user, content)
+  const groupId = studentGroupId(user)
+  return !!groupId && groupId === content.groupId && content.status !== "locked"
+}
+
+function runTool(cmd: string, args: string[], timeout: number): Promise<{ ok: boolean; missing: boolean; stdout: string }> {
+  return new Promise((resolve) => {
+    execFile(cmd, args, { timeout }, (err, stdout) => { // nosemgrep
+      if (err && (err as NodeJS.ErrnoException).code === "ENOENT") return resolve({ ok: false, missing: true, stdout: "" })
+      resolve({ ok: !err, missing: false, stdout: String(stdout ?? "") })
+    })
+  })
+}
+
+/* GET /content/:id/pages → { success, count } */
+router.get("/content/:id/pages", async (req: AuthRequest, res: Response): Promise<void> => {
+  const user = await userFromRequest(req)
+  if (!user) { res.status(401).json({ success: false }); return }
+  const id = numberValue(req.params.id)
+  const content = id !== null ? await getTeacherContent(id) : null
+  if (!content || !content.file) { res.status(404).json({ success: false, message: "Fayl topilmadi" }); return }
+  if (!(await canViewContentFile(user, content))) { res.status(403).json({ success: false }); return }
+
+  const pdfPath = await contentPdfPath(content)
+  if (!pdfPath) { res.status(415).json({ success: false, message: "Bu fayl sahifalarga ajratilmaydi" }); return }
+  const key = `${pdfPath}:${fs.statSync(pdfPath).mtimeMs}` // nosemgrep
+  let count = pageCountCache.get(key)
+  if (count === undefined) {
+    const info = await runTool("pdfinfo", [pdfPath], 15000)
+    if (info.missing) { res.status(501).json({ success: false, message: "Serverda poppler-utils o'rnatilmagan" }); return }
+    count = Number(/Pages:\s+(\d+)/.exec(info.stdout)?.[1] ?? 0)
+    if (!count) { res.status(422).json({ success: false, message: "PDF o'qilmadi" }); return }
+    pageCountCache.set(key, count)
+  }
+  res.json({ success: true, count })
+})
+
+/* GET /content/:id/pages/:n → image/png (1 dan boshlab) */
+router.get("/content/:id/pages/:n", async (req: AuthRequest, res: Response): Promise<void> => {
+  const user = await userFromRequest(req)
+  if (!user) { res.status(401).end(); return }
+  const id = numberValue(req.params.id)
+  const page = numberValue(req.params.n)
+  const content = id !== null ? await getTeacherContent(id) : null
+  if (!content || !content.file || page === null || page < 1 || page > 2000) { res.status(404).end(); return }
+  if (!(await canViewContentFile(user, content))) { res.status(403).end(); return }
+
+  const pdfPath = await contentPdfPath(content)
+  if (!pdfPath) { res.status(415).end(); return }
+  const version = Math.round(fs.statSync(pdfPath).mtimeMs) // nosemgrep
+  const dir = path.join(os.tmpdir(), "lms-pdf-pages", `${content.id}_${version}`)
+  fs.mkdirSync(dir, { recursive: true })
+  const prefix = path.join(dir, `p${page}`) // nosemgrep
+  const png = `${prefix}.png`
+  if (!fs.existsSync(png)) { // nosemgrep
+    const out = await runTool("pdftoppm", ["-f", String(page), "-l", String(page), "-r", String(PAGE_IMAGE_DPI), "-png", "-singlefile", pdfPath, prefix], 30000)
+    if (out.missing) { res.status(501).end(); return }
+    if (!out.ok || !fs.existsSync(png)) { res.status(422).end(); return } // nosemgrep
+  }
+  res.setHeader("Content-Type", "image/png")
+  res.setHeader("Cache-Control", "private, max-age=86400")
+  fs.createReadStream(png).pipe(res) // nosemgrep
+})
+
 router.get("/content/:id/files/:fileId", async (req: AuthRequest, res: Response): Promise<void> => {
   const user = await userFromRequest(req)
   if (!user) {
