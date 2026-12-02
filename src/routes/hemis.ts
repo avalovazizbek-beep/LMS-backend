@@ -3601,8 +3601,10 @@ router.get("/oauth/:role", async (req, res: Response) => {
   // POST — something scanners don't do.
   res.type("html").send(`<!doctype html>
 <html><head><meta charset="utf-8"><title>HEMIS orqali kirish</title></head>
-<body style="font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#f6f9ff;color:#012970">
-<p>Tizimga kirilmoqda...</p>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<body style="font-family:system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:20px;height:100vh;margin:0;padding:0 24px;box-sizing:border-box;text-align:center;background:#f6f9ff;color:#012970">
+<p id="msg" style="margin:0;font-size:17px">Tizimga kirilmoqda...</p>
+<a id="app" href="#" style="display:none;padding:16px 28px;border-radius:16px;background:#1d63d8;color:#fff;font-weight:700;font-size:17px;text-decoration:none">SamISI LMS ilovasiga qaytish</a>
 <script>
 fetch(${scriptJson(`/api/hemis/oauth/exchange/${requestedRole}`)}, {
   method: "POST",
@@ -3610,7 +3612,19 @@ fetch(${scriptJson(`/api/hemis/oauth/exchange/${requestedRole}`)}, {
   body: JSON.stringify({ code: ${scriptJson(code)}, state: ${scriptJson(state)} }) // nosemgrep
 })
   .then(function (r) { return r.json() })
-  .then(function (data) { window.location.href = data.redirect })
+  .then(function (data) {
+    var target = String(data.redirect || "")
+    if (/^https?:/i.test(target)) { window.location.href = target; return }
+    // Mobil ilova (samisi://...). Android Chrome foydalanuvchi bosmagan holda
+    // sahifadan ilovaga o'tishni bloklaydi, shuning uchun tugma ham ko'rsatiladi.
+    document.getElementById("msg").textContent = /[?&]code=/.test(target)
+      ? "Kirish tasdiqlandi. Davom etish uchun tugmani bosing."
+      : "Kirishda xatolik. Ilovaga qaytib, qayta urinib ko'ring."
+    var a = document.getElementById("app")
+    a.href = target
+    a.style.display = "inline-block"
+    window.location.href = target
+  })
   .catch(function () {
     window.location.href = ${scriptJson(new URL(OAUTH_CALLBACK_PATH, FRONTEND_URL).toString())} + "?error=oauth_failed&message=" + encodeURIComponent("Tarmoq xatosi")
   })
