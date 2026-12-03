@@ -75,6 +75,26 @@ async function main() {
       )
     }
   }
+
+  // Mobil ilova kirishlari: qurilma kaliti faqat ilova /oauth/mobile/redeem
+  // qilganda yaratiladi — kalitdagi ID token ichidagi userId bilan bir xil
+  console.log("\nMobil ilova kirishlari (oxirgi 15, qurilma kaliti bo'yicha):")
+  const mobile = await rows(
+    "SELECT user_key, created_at, last_used_at, revoked_at FROM lms_mobile_sessions ORDER BY id DESC LIMIT 15"
+  )
+  if (!mobile.length) console.log("  (yozuv yo'q)")
+  for (const m of mobile) {
+    const key = String(m.user_key)
+    const id = key.split(":")[1] ?? ""
+    const name = (await rows(
+      "SELECT full_name FROM lms_platform_sessions WHERE user_id = ? AND full_name <> '' ORDER BY login_at DESC LIMIT 1",
+      [id]
+    ))[0]?.full_name
+    const admin = key.startsWith("employee:") && adminIds.has(id) ? "  ADMIN" : ""
+    console.log(
+      `  ${fmt(m.created_at)}  ${key}${admin}  ${name ?? "(ism topilmadi)"}${m.revoked_at ? "  (chiqqan)" : ""}`
+    )
+  }
 }
 
 main()
