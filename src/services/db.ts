@@ -172,6 +172,20 @@ export async function initDatabase() {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
   `)
 
+  // ── Mobil ilova: qurilma sessiyalari (HEMIS orqali bir marta kirib, keyin PIN bilan) ──
+  await exec(`
+    CREATE TABLE IF NOT EXISTS lms_mobile_sessions (
+      id           INT AUTO_INCREMENT PRIMARY KEY,
+      user_key     VARCHAR(80) NOT NULL,
+      token_hash   CHAR(64) NOT NULL,
+      created_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      last_used_at TIMESTAMP NULL DEFAULT NULL,
+      revoked_at   TIMESTAMP NULL DEFAULT NULL,
+      UNIQUE KEY uq_mobile_sessions_token (token_hash),
+      INDEX idx_mobile_sessions_user (user_key)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+  `)
+
   await exec(`
     CREATE TABLE IF NOT EXISTS lms_teacher_groups (
       user_id  INT NOT NULL,

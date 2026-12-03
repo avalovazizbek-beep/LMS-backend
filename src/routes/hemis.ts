@@ -15,6 +15,7 @@ import { refreshStudentFromHemis } from "../services/hemisSync"
 import { isStudentBlocked, isUnblockedCancelledMasofaviy, STUDENT_CANCELLED_CODE, STUDENT_CANCELLED_MESSAGE } from "../services/studentCancellationStore"
 import { isSafeFileName, resolveInside, existingFileInside } from "../services/safePath"
 import { isAllowedAppRedirect, isValidCodeChallenge, createMobileHandoff, redeemMobileHandoff, appRedirectUrl } from "../services/mobileAuth"
+import { createMobileSession, mobileUserKey, revokeMobileSession, useMobileSession } from "../services/mobileSessions"
 import { withSinovControls } from "../services/sinovSandbox"
 import {
   teacherUserId,
@@ -3744,13 +3745,31 @@ router.post("/oauth/callback", async (req, res: Response) => {
 })
 
 /* ── POST /api/hemis/oauth/mobile/redeem — mobil ilova kodni tokenga almashtiradi ── */
-router.post("/oauth/mobile/redeem", (req, res: Response) => {
+router.post("/oauth/mobile/redeem", async (req, res: Response) => {
   const result = redeemMobileHandoff(req.body?.code, req.body?.code_verifier)
   if (!result) {
     res.status(400).json({ success: false, message: "Kirish kodi yaroqsiz yoki eskirgan" })
     return
   }
-  res.json({ success: true, token: result.token, role: result.role })
+  // Qurilma kaliti: keyingi kirishlar PIN bilan, LMS tokeni tugasa shu kalit bilan yangilanadi
+  let refreshToken: string | undefined
+  try {
+    const key = mobileUserKey((jwt.decode(result.token) ?? {}) as Record<string, unknown>)
+    if (key) refreshToken = await createMobileSession(key)
+  } catch (err) {
+    console.warn("[mobile session] yaratilmadi:", extractMessage(err))
+  }
+  res.json({ success: true, token: result.token, role: result.role, ...(refreshToken ? { refreshToken } : {}) })
+})
+
+/* Mobil ilovadan chiqish — qurilma kaliti bekor qilinadi */
+router.post("/mobile/logout", async (req, res: Response) => {
+  try {
+    await revokeMobileSession(req.body?.refreshToken)
+  } catch (err) {
+    console.warn("[mobile session] bekor qilinmadi:", extractMessage(err))
+  }
+  res.json({ success: true })
 })
 
 /* ── GET /api/hemis/download  (token-authenticated file proxy) ───── */
@@ -3969,6 +3988,26 @@ router.post("/refresh", async (req, res: Response) => {
     decoded = jwt.verify(rawToken, JWT_SECRET, { ignoreExpiration: true }) as Record<string, unknown>
   } catch {
     res.status(401).json({ success: false, message: "Token yaroqsiz" })
+    return
+  }
+
+  // Mobil ilova: HEMIS OAuth sessiyasi parolsiz — qurilma kaliti bilan yangilanadi
+  const mobileRefresh = req.body?.mobileRefreshToken
+  if (mobileRefresh) {
+    const key = mobileUserKey(decoded)
+    let ok = false
+    try {
+      ok = !!key && (await useMobileSession(mobileRefresh, key))
+    } catch (err) {
+      console.warn("[mobile session] tekshirilmadi:", extractMessage(err))
+    }
+    if (!ok) {
+      res.status(401).json({ success: false, message: "Sessiya tugadi, qaytadan kiring" })
+      return
+    }
+    if (decoded.role === "student" && await isBlockedStudentToken(rawToken)) { sendStudentCancelled(res); return }
+    const { iat: _iat, exp: _exp, ...claims } = decoded
+    res.json({ success: true, token: jwt.sign(claims, JWT_SECRET, { expiresIn: LMS_TOKEN_TTL }), role: decoded.role })
     return
   }
 
