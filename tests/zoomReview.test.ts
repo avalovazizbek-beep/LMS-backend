@@ -53,19 +53,49 @@ test("review-login: noto'g'ri parol 401, to'g'risi token va sandbox guruh", asyn
   assert.ok(inserts.some((p) => p.includes(ZOOM_REVIEW_GROUP_ID)), "sandbox guruh yozilmadi")
 })
 
-test("guard: faqat Zoom oqimi API'lari ochiq, qolgani 403", async () => {
+test("guard: faqat Zoom oqimi va o'qituvchi sahifalari ochiq, qolgani 403", async () => {
   const auth = { Authorization: `Bearer ${await reviewToken()}` }
-  for (const path of ["/api/meetings", "/api/integrations/zoom/status", "/api/teaching/groups", "/api/notifications", "/api/photos/me", "/api/admin/check"]) {
+  for (const path of ["/api/meetings", "/api/integrations/zoom/status", "/api/teaching/groups", "/api/teaching/content", "/api/teaching/schedule", "/api/auth/login-history", "/api/notifications", "/api/photos/me", "/api/admin/check"]) {
     const res = await fetch(`${app.base}${path}`, { headers: auth })
     assert.equal(res.status, 200, path)
   }
-  for (const path of ["/api/hemis/employee/attendance-journal", "/api/photos/student/123", "/api/teaching/content", "/api/admin/users", "/api/announcements/mine", "/api/face/status"]) {
+  for (const path of ["/api/photos/student/123", "/api/admin/users", "/api/face/status", "/api/teaching/content/5/submissions", "/api/support/conversations/7"]) {
     const res = await fetch(`${app.base}${path}`, { headers: auth })
     assert.equal(res.status, 403, path)
   }
   // ?token= bilan ham (fayl havolalari) o'sha cheklov
   const viaQuery = await fetch(`${app.base}/api/photos/student/123?token=${encodeURIComponent(auth.Authorization.slice(7))}`)
   assert.equal(viaQuery.status, 403)
+})
+
+test("guard: HEMIS, e'lon, so'rovnoma va murojaatlar — bo'sh javob, route'ga yetmaydi", async () => {
+  const auth = { Authorization: `Bearer ${await reviewToken()}` }
+  for (const path of ["/api/hemis/employee/attendance-journal", "/api/hemis/semesters", "/api/teaching/groups-by-year?year=2025", "/api/announcements/mine", "/api/surveys/my", "/api/support/conversations"]) {
+    const res = await fetch(`${app.base}${path}`, { headers: auth })
+    assert.equal(res.status, 200, path)
+    const data = await res.json() as { data?: unknown[]; passed?: boolean }
+    assert.deepEqual(data.data, [], path)
+    assert.equal(data.passed, undefined, path)
+  }
+  const count = await (await fetch(`${app.base}/api/surveys/my/pending-count`, { headers: auth })).json() as { count: number }
+  assert.equal(count.count, 0)
+  const subjects = await (await fetch(`${app.base}/api/teaching/my-subjects?groupId=${ZOOM_REVIEW_GROUP_ID}`, { headers: auth })).json() as { data: { groupId: number }[] }
+  assert.equal(subjects.data[0]?.groupId, ZOOM_REVIEW_GROUP_ID)
+  // Yozish (murojaat yuborish, baho qo'yish) yopiq
+  assert.equal((await post("/api/support/conversations", { subject: "x" }, auth)).status, 403)
+  assert.equal((await post("/api/teaching/period-grade", { groupId: ZOOM_REVIEW_GROUP_ID }, auth)).status, 403)
+})
+
+test("guard: test hisobi faqat o'z sandbox guruhini so'ray oladi", async () => {
+  const auth = { Authorization: `Bearer ${await reviewToken()}` }
+  for (const path of ["/api/teaching/grade-journal?groupId=865&subject=x", "/api/teaching/attendance/month?groupId=865&subject=x&month=2026-11", "/api/teaching/content?group=865"]) {
+    const res = await fetch(`${app.base}${path}`, { headers: auth })
+    assert.equal(res.status, 403, path)
+  }
+  const own = await fetch(`${app.base}/api/teaching/grade-journal?groupId=${ZOOM_REVIEW_GROUP_ID}&subject=x`, { headers: auth })
+  assert.equal(own.status, 200)
+  const foreignSubjects = await (await fetch(`${app.base}/api/teaching/my-subjects?groupId=865`, { headers: auth })).json() as { data: unknown[] }
+  assert.deepEqual(foreignSubjects.data, [])
 })
 
 test("guard: employee-me HEMIS'siz test profilini qaytaradi", async () => {

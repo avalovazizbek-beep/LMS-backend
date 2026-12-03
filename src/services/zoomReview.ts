@@ -16,8 +16,10 @@ import { addTeacherGroups, upsertGroups } from "./teachingStore"
    - id'lar HEMIS'da hech qachon uchramaydigan diapazonda (9501/9601 kabi
      demo id'lar real talabalar bilan to'qnashgan edi);
    - yagona guruhi — talabasiz "qum quti" guruh;
-   - HEMIS'ga hech qanday so'rov ketmaydi va faqat Profil/Meeting
-     sahifalari ishlatadigan API'lar ochiq (zoomReviewGuard). ────────── */
+   - HEMIS'ga hech qanday so'rov ketmaydi va faqat Profil/Meeting hamda
+     o'z sandbox guruhidagi o'qituvchi sahifalari ochiq (zoomReviewGuard).
+   Shu hisob Google Play tekshiruvchisiga ham beriladi: mobil ilovadagi
+   "Demo sign-in" xuddi shu /review-login'ga murojaat qiladi. ───────── */
 
 const JWT_SECRET = process.env.JWT_SECRET || "secret"
 const REVIEW_LOGIN = (process.env.ZOOM_REVIEW_LOGIN || "").trim().toLowerCase()
@@ -112,23 +114,52 @@ export function signZoomReviewToken(): string {
 }
 
 /* ── Test hisobi uchun ochiq API'lar ────────────────────────────────────
-   Faqat Zoom oqimi (Profil → ulash/uzish, Meeting → yaratish/boshlash)
-   va sahifa qobig'i (header, bildirishnomalar) ishlatadiganlari. Qolgan
-   hamma narsa — HEMIS proksi, talabalar, rasmlar, e'lonlar, admin —
-   403: oddiy o'qituvchi hisobida ochiq bo'lgan keng ruxsatlar (masalan
-   istalgan talaba surati) tashqi tekshiruvchiga berilmaydi. ─────────── */
+   Zoom oqimi (Profil → ulash/uzish, Meeting → yaratish/boshlash), sahifa
+   qobig'i (header, bildirishnomalar) va Google Play tekshiruvchisi mobil
+   ilovada ko'radigan o'qituvchi sahifalari (Fanlar, Baholash, Jadval,
+   Davomat jurnali, Kirish tarixi) — bular hammasi o'qituvchi id'si yoki
+   uning guruhlari bo'yicha cheklangan, test hisobida esa yagona guruh —
+   talabasiz sandbox. Qolgan hamma narsa — talabalar, rasmlar, admin,
+   baho/davomat yozish — 403. ────────────────────────────────────────── */
 const ALLOWED: Array<[method: string, path: RegExp]> = [
   ["*", /^\/integrations\/zoom(\/|$)/],
   ["GET", /^\/integrations\/google\/status$/],
   ["*", /^\/meetings(\/|$)/],
-  ["GET", /^\/teaching\/(groups|exam-settings|certificate|certificate\/template)$/],
+  ["GET", /^\/teaching\/(groups|exam-settings|certificate|certificate\/template|schedule|grading-pending|content|attendance\/month|grade-journal)$/],
   ["POST", /^\/teaching\/certificate\/seen$/],
-  ["GET", /^\/auth\/me$/],
+  ["GET", /^\/auth\/(me|login-history)$/],
   ["POST", /^\/auth\/(heartbeat|logout)$/],
   ["GET", /^\/admin\/check$/],
   ["*", /^\/notifications(\/|$)/],
   ["GET", /^\/photos\/me$/],
 ]
+
+/* HEMIS'ga yoki real foydalanuvchilarga tegadigan, lekin ilova ochilishi
+   uchun kerak bo'lgan GET'lar — test hisobiga bo'sh javob (HEMIS'ga
+   "zoom-review" soxta tokeni bilan so'rov ketmaydi; real e'lon, so'rovnoma
+   va murojaatlar tashqi tekshiruvchiga ko'rinmaydi). */
+const EMPTY_LIST_GET: RegExp[] = [
+  /^\/hemis\//,
+  /^\/teaching\/groups-by-year$/,
+  /^\/announcements\/(mine|guide)$/,
+  /^\/surveys\/my$/,
+  /^\/support\/(conversations|teachers)$/,
+]
+export const ZOOM_REVIEW_SUBJECT = "Demo subject (review sandbox)"
+
+/** So'rovdagi guruh id'lari (query: groupId/group, body: groupId/groupIds) —
+ *  test hisobi faqat o'z sandbox guruhiga murojaat qila oladi. */
+function touchesForeignGroup(req: Request): boolean {
+  const ids: unknown[] = []
+  for (const key of ["groupId", "group"]) {
+    const v = req.query?.[key]
+    if (v !== undefined && v !== "") ids.push(v)
+  }
+  const body = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {}
+  if (body.groupId !== undefined && body.groupId !== null) ids.push(body.groupId)
+  if (Array.isArray(body.groupIds)) ids.push(...body.groupIds)
+  return ids.some((id) => Number(id) !== ZOOM_REVIEW_GROUP_ID)
+}
 
 function isAllowed(method: string, path: string): boolean {
   return ALLOWED.some(([m, re]) => (m === "*" || m === method) && re.test(path))
@@ -165,18 +196,31 @@ export function zoomReviewGuard(req: Request, res: Response, next: NextFunction)
     res.json({ success: true, data: reviewEmployeeProfile(), source: "zoom-review" })
     return
   }
-  if (!isAllowed(req.method, req.path)) {
-    res.status(403).json({ success: false, message: "Not available for the Zoom review test account" })
-    return
-  }
-  // Meeting faqat sandbox guruhga — real guruh talabalariga "yangi dars"
-  // bildirishnomasi ketib qolmasin
-  if (req.method === "POST" && req.path === "/meetings") {
-    const groupIds: unknown[] = Array.isArray(req.body?.groupIds) ? req.body.groupIds : []
-    if (groupIds.some((id) => Number(id) !== ZOOM_REVIEW_GROUP_ID)) {
-      res.status(403).json({ success: false, message: "The test account can create meetings only for its sandbox group" })
+  if (req.method === "GET") {
+    if (req.path === "/surveys/my/pending-count") {
+      res.json({ success: true, count: 0 })
       return
     }
+    if (EMPTY_LIST_GET.some((re) => re.test(req.path))) {
+      res.json({ success: true, data: [], source: "zoom-review" })
+      return
+    }
+    // Fan tanlovi bo'sh qolmasin; HEMIS'ga zaxira so'rov ham ketmasin
+    if (req.path === "/teaching/my-subjects") {
+      const ok = touchesForeignGroup(req) ? [] : [{ groupId: ZOOM_REVIEW_GROUP_ID, subjectName: ZOOM_REVIEW_SUBJECT }]
+      res.json({ success: true, data: ok })
+      return
+    }
+  }
+  if (!isAllowed(req.method, req.path)) {
+    res.status(403).json({ success: false, message: "Not available for the test account" })
+    return
+  }
+  // Faqat sandbox guruh — real guruh ma'lumoti ko'rinmasin, real guruh
+  // talabalariga "yangi dars" bildirishnomasi ketib qolmasin
+  if (touchesForeignGroup(req)) {
+    res.status(403).json({ success: false, message: "The test account can use only its sandbox group" })
+    return
   }
   next()
 }
