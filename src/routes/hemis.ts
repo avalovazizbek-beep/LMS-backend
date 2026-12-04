@@ -3756,8 +3756,10 @@ router.post("/oauth/exchange/:role", async (req, res: Response) => {
     res.json({ redirect: callbackUrl.toString() })
   } catch (err) {
     if (mobileRedirect) {
+      // Ilova (1.5.1+) turni tarjima qilib ko'rsatadi; eski ilova noma'lum turda message'ni chiqaradi
       const error = err instanceof StudentCancelledError ? STUDENT_CANCELLED_CODE
-        : err instanceof NotMasofaviyError ? "not_masofaviy" : "oauth_failed"
+        : err instanceof NotMasofaviyError ? "not_masofaviy"
+        : err instanceof HemisOAuthTokenError ? err.kind : "oauth_failed"
       res.json({ redirect: appRedirectUrl(mobileRedirect, { error, message: extractMessage(err, "HEMIS OAuth orqali kirishda xatolik") }) })
       return
     }
