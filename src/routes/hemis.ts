@@ -3,7 +3,7 @@ import type mysql from "mysql2/promise"
 import axios, { AxiosError } from "axios"
 import jwt from "jsonwebtoken"
 import archiver from "archiver"
-import { randomBytes } from "crypto"
+import { randomBytes, createHash } from "crypto"
 import https from "https"
 import fs from "fs"
 import path from "path"
@@ -1664,6 +1664,32 @@ async function isMasofaviyStudent(studentIdNumber?: string): Promise<boolean> {
   }
   liveNotMasofaviyUntil.set(studentIdNumber, Date.now() + LIVE_NOT_MASOFAVIY_TTL_MS)
   return false
+}
+
+// Bir xil OAuth kodi bilan ikkinchi marta kelgan so'rov HEMIS'ga qayta
+// yuborilmaydi — birinchisining natijasiga ulanadi. Production logi
+// (2026-12-04): 6089 ta "Authorization code has been revoked" — HEMIS sekin
+// bo'lganda talaba "Tizimga kirilmoqda..." sahifasini yangilardi (yoki xatodan
+// keyin Orqaga bosardi), sahifa o'sha kodni yana POST qilardi, birinchi so'rov
+// esa kodni allaqachon "yondirgan" bo'lardi. Muvaffaqiyatli natija 2 daqiqa
+// saqlanadi; xato saqlanmaydi (keyingi urinish HEMIS'ga qayta boradi).
+type OAuthSessionResult = Awaited<ReturnType<typeof createOAuthSession>>
+const OAUTH_EXCHANGE_DEDUPE_MS = 2 * 60 * 1000
+const oauthExchanges = new Map<string, { promise: Promise<OAuthSessionResult>; expiresAt: number }>()
+
+function sharedOAuthSession(role: OAuthRole, code: string, redirectUri: string, expectedLogin?: string) {
+  const now = Date.now()
+  for (const [k, v] of oauthExchanges) if (v.expiresAt <= now) oauthExchanges.delete(k)
+  const key = createHash("sha256").update(`${role}\n${redirectUri}\n${code}`).digest("hex")
+  const existing = oauthExchanges.get(key)
+  if (existing) {
+    console.log(`[HEMIS oauth] role=${role} takroriy kod — birinchi so'rov natijasiga ulandi`)
+    return { promise: existing.promise, joined: true }
+  }
+  const entry = { promise: createOAuthSession(role, code, redirectUri, expectedLogin), expiresAt: now + OAUTH_EXCHANGE_DEDUPE_MS }
+  oauthExchanges.set(key, entry)
+  entry.promise.catch(() => { if (oauthExchanges.get(key) === entry) oauthExchanges.delete(key) })
+  return { promise: entry.promise, joined: false }
 }
 
 async function createOAuthSession(requestedRole: OAuthRole, code: string, redirectUri: string, expectedLogin?: string) {
@@ -3647,8 +3673,11 @@ router.get("/oauth/:role", async (req, res: Response) => {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <body style="font-family:system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:20px;height:100vh;margin:0;padding:0 24px;box-sizing:border-box;text-align:center;background:#f6f9ff;color:#012970">
 <p id="msg" style="margin:0;font-size:17px">Tizimga kirilmoqda...</p>
+<p id="wait" style="display:none;margin:0;font-size:14px;color:#5b6b8c;max-width:360px">HEMIS javobini kutyapmiz — bu 30 soniyagacha cho'zilishi mumkin. Iltimos, sahifani yangilamang.</p>
 <a id="app" href="#" style="display:none;padding:16px 28px;border-radius:16px;background:#1d63d8;color:#fff;font-weight:700;font-size:17px;text-decoration:none">SamISI LMS ilovasiga qaytish</a>
 <script>
+// HEMIS sekin bo'lsa talaba sahifani yangilab yubormasligi uchun
+var waitTimer = setTimeout(function () { document.getElementById("wait").style.display = "block" }, 4000)
 fetch(${scriptJson(`/api/hemis/oauth/exchange/${requestedRole}`)}, {
   method: "POST",
   headers: { "Content-Type": "application/json" },
@@ -3656,8 +3685,12 @@ fetch(${scriptJson(`/api/hemis/oauth/exchange/${requestedRole}`)}, {
 })
   .then(function (r) { return r.json() })
   .then(function (data) {
+    clearTimeout(waitTimer)
+    document.getElementById("wait").style.display = "none"
     var target = String(data.redirect || "")
-    if (/^https?:/i.test(target)) { window.location.href = target; return }
+    // replace: bu oraliq sahifa tarixda qolmaydi — xatodan keyin "Orqaga"
+    // bosilsa, u qayta ochilib o'sha (ishlatilgan) kodni yana yubormaydi
+    if (/^https?:/i.test(target)) { window.location.replace(target); return }
     // Mobil ilova (samisi://...). Android Chrome foydalanuvchi bosmagan holda
     // sahifadan ilovaga o'tishni bloklaydi, shuning uchun tugma ham ko'rsatiladi.
     document.getElementById("msg").textContent = /[?&]code=/.test(target)
@@ -3669,7 +3702,7 @@ fetch(${scriptJson(`/api/hemis/oauth/exchange/${requestedRole}`)}, {
     window.location.href = target
   })
   .catch(function () {
-    window.location.href = ${scriptJson(new URL(OAUTH_CALLBACK_PATH, FRONTEND_URL).toString())} + "?error=oauth_failed&message=" + encodeURIComponent("Tarmoq xatosi")
+    window.location.replace(${scriptJson(new URL(OAUTH_CALLBACK_PATH, FRONTEND_URL).toString())} + "?error=oauth_failed&message=" + encodeURIComponent("Tarmoq xatosi"))
   })
 </script>
 </body></html>`)
@@ -3705,10 +3738,13 @@ router.post("/oauth/exchange/:role", async (req, res: Response) => {
     : null
 
   try {
-    const result = await createOAuthSession(effectiveRole, code, redirectUri, statePayload.expectedLogin)
-    void saveUserToDb(result.token, result.role)
-    recordStudentLogin(result.token, loginMeta(req))
-    void syncTeacherFromHemis(result.token, loginMeta(req))
+    const { promise, joined } = sharedOAuthSession(effectiveRole, code, redirectUri, statePayload.expectedLogin)
+    const result = await promise
+    if (!joined) {
+      void saveUserToDb(result.token, result.role)
+      recordStudentLogin(result.token, loginMeta(req))
+      void syncTeacherFromHemis(result.token, loginMeta(req))
+    }
     if (mobileRedirect) {
       // Token URL'da yurmaydi — ilova bir martalik kodni PKCE bilan almashtiradi
       const handoff = createMobileHandoff(result.token, result.role, statePayload.codeChallenge as string)
@@ -3764,10 +3800,13 @@ router.post("/oauth/callback", async (req, res: Response) => {
   const effectiveRole = normalizeOAuthRole(statePayload.role) || requestedRole
 
   try {
-    const result = await createOAuthSession(effectiveRole, code, redirectUri, statePayload.expectedLogin)
-    void saveUserToDb(result.token, result.role)
-    recordStudentLogin(result.token, loginMeta(req))
-    void syncTeacherFromHemis(result.token, loginMeta(req))
+    const { promise, joined } = sharedOAuthSession(effectiveRole, code, redirectUri, statePayload.expectedLogin)
+    const result = await promise
+    if (!joined) {
+      void saveUserToDb(result.token, result.role)
+      recordStudentLogin(result.token, loginMeta(req))
+      void syncTeacherFromHemis(result.token, loginMeta(req))
+    }
     if (statePayload.appRedirect && isAllowedAppRedirect(statePayload.appRedirect) && isValidCodeChallenge(statePayload.codeChallenge)) {
       // Mobil ilova boshlagan kirish: sahifa ilovaga qaytaradi, token bermaymiz
       const handoff = createMobileHandoff(result.token, result.role, statePayload.codeChallenge)
