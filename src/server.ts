@@ -15,6 +15,7 @@ import meetingsRoutes, { setSocketIO } from "./routes/meetings"
 import meetingInternalRoutes from "./routes/meetingInternal"
 import localResourcesRoutes from "./routes/localResources"
 import notificationsRoutes from "./routes/notifications"
+import pushRoutes from "./routes/push"
 import boardRoutes from "./routes/board"
 import hemisRoutes from "./routes/hemis"
 import teachingRoutes from "./routes/teaching"
@@ -122,6 +123,7 @@ app.use("/api/meetings", meetingsRoutes)
 app.use("/api/internal", meetingInternalRoutes)
 app.use("/api/local-resources", localResourcesRoutes)
 app.use("/api/notifications", notificationsRoutes)
+app.use("/api/push", pushRoutes)
 app.use("/api/board", boardRoutes)
 app.use("/api/hemis", hemisRoutes)
 app.use("/api/teaching", teachingRoutes)

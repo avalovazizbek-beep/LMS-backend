@@ -2,6 +2,7 @@ import type { RowDataPacket, ResultSetHeader } from "mysql2"
 import { pool } from "./db"
 import { teacherUserId, studentUserId } from "./teachingStore"
 import { hasPermission, MANAGED_ROLES, type AdminModule } from "./permissionsStore"
+import { pushSafe } from "./pushService"
 import type { AuthRequest } from "../middleware/auth"
 
 /**
@@ -43,7 +44,7 @@ export function notificationOwnerOf(req: AuthRequest): NotificationOwner {
 export async function createNotification(input: CreateNotificationInput): Promise<void> {
   if (!input.userId) return
   // dedupeKey bo'lsa — (egasi, kalit) noyob: takroriy eslatma jim o'tkaziladi
-  await pool.query<ResultSetHeader>(
+  const [result] = await pool.query<ResultSetHeader>(
     `INSERT ${input.dedupeKey ? "IGNORE " : ""}INTO lms_notifications
        (user_role, user_id, type, title, body, link, i18n_key, i18n_params, dedupe_key)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -59,6 +60,10 @@ export async function createNotification(input: CreateNotificationInput): Promis
       input.dedupeKey ?? null,
     ]
   )
+  // Mobil ilovaga ham (FCM kaliti sozlangan bo'lsa) — faqat yangi yozuv uchun
+  if (result.affectedRows > 0) {
+    pushSafe({ role: input.role, userId: input.userId }, { title: input.title, body: input.body, link: input.link, tag: input.dedupeKey })
+  }
 }
 
 /**
@@ -99,6 +104,7 @@ export async function bumpGroupedNotification(
       `UPDATE lms_notifications SET title = ?, body = ?, i18n_key = ?, i18n_params = ?, link = ?, created_at = CURRENT_TIMESTAMP WHERE id = ?`,
       [title.slice(0, 255), body, input.i18nKey ?? null, JSON.stringify(params), input.link ?? null, existing.id]
     )
+    pushSafe({ role: input.role, userId: input.userId }, { title, body, link: input.link, tag: input.groupKey }, input.groupKey)
     return
   }
   await pool.query<ResultSetHeader>(
@@ -107,6 +113,7 @@ export async function bumpGroupedNotification(
     [input.role, input.userId, input.type, title.slice(0, 255), body, input.link ?? null,
       input.i18nKey ?? null, JSON.stringify(params), input.groupKey]
   )
+  pushSafe({ role: input.role, userId: input.userId }, { title, body, link: input.link, tag: input.groupKey }, input.groupKey)
 }
 
 export function bumpGroupedSafe(input: Parameters<typeof bumpGroupedNotification>[0]): void {

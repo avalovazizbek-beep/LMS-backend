@@ -1257,6 +1257,24 @@ export async function initDatabase() {
   await execIgnoreDuplicate(`ALTER TABLE face_requests ADD COLUMN user_id INT NULL`)
   await execIgnoreDuplicate(`ALTER TABLE face_requests ADD COLUMN user_role VARCHAR(20) NULL`)
 
+  // Mobil ilova push bildirishnomalari: qurilmaning FCM tokeni → egasi (rol + ID).
+  // Bitta token bitta egaga tegishli: boshqa hisob bilan kirilsa token o'sha
+  // hisobga ko'chadi, chiqishda o'chiriladi (services/pushService.ts).
+  await execSafe(`
+    CREATE TABLE IF NOT EXISTS lms_push_tokens (
+      id          INT AUTO_INCREMENT PRIMARY KEY,
+      user_role   VARCHAR(20) NOT NULL,
+      user_id     INT NOT NULL,
+      token       VARCHAR(255) CHARACTER SET ascii NOT NULL,
+      platform    VARCHAR(16) NOT NULL DEFAULT 'android',
+      lang        VARCHAR(8) NULL,
+      created_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      UNIQUE KEY uq_push_token (token),
+      INDEX idx_push_owner (user_role, user_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+  `, "lms_push_tokens")
+
 
   // ── HEMIS to'liq talaba/xodim ro'yxati (fon rejimida sinxronlanadi,
   // services/hemisSync.ts) — login blokidan mustaqil, admin-token
