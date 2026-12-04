@@ -53,6 +53,13 @@ test("review-login: noto'g'ri parol 401, to'g'risi token va sandbox guruh", asyn
   assert.ok(inserts.some((p) => p.includes(ZOOM_REVIEW_GROUP_ID)), "sandbox guruh yozilmadi")
 })
 
+test("review-login: Zoom eslatmasidan nusxa olingan parol chetidagi bo'sh joy kesiladi", async () => {
+  const res = await post("/api/integrations/zoom/review-login", { login: " zoom.reviewer ", password: " Test-Pass-123\n" })
+  assert.equal(res.status, 200)
+  const inside = await post("/api/integrations/zoom/review-login", { login: "zoom.reviewer", password: "Test- Pass-123" })
+  assert.equal(inside.status, 401)
+})
+
 test("guard: faqat Zoom oqimi va o'qituvchi sahifalari ochiq, qolgani 403", async () => {
   const auth = { Authorization: `Bearer ${await reviewToken()}` }
   for (const path of ["/api/meetings", "/api/integrations/zoom/status", "/api/teaching/groups", "/api/teaching/content", "/api/teaching/schedule", "/api/auth/login-history", "/api/notifications", "/api/photos/me", "/api/admin/check"]) {

@@ -134,8 +134,12 @@ router.post("/review-login", async (req: Request, res: Response): Promise<void> 
   }
   const login = typeof req.body?.login === "string" ? req.body.login : ""
   const password = typeof req.body?.password === "string" ? req.body.password : ""
-  if (!checkZoomReviewCredentials(login, password)) {
+  const check = checkZoomReviewCredentials(login, password)
+  if (!check.ok) {
     recordZoomReviewFailure(ip)
+    console.warn(
+      `[zoom review] kirish rad etildi: login ${check.loginOk ? "to'g'ri" : "noto'g'ri"}, parol ${check.passwordOk ? "to'g'ri" : "noto'g'ri"} (uzunligi ${password.length}), ip ${ip}`
+    )
     res.status(401).json({ success: false, message: "Wrong username or password" })
     return
   }

@@ -39,11 +39,15 @@ function sha256(text: string): Buffer {
   return crypto.createHash("sha256").update(text, "utf8").digest()
 }
 
-export function checkZoomReviewCredentials(login: string, password: string): boolean {
-  if (!isZoomReviewEnabled()) return false
+/** Login va parolni alohida tekshiradi — xato bo'lsa logga qaysi biri mos
+ *  kelmagani yoziladi (parolning o'zi hech qachon yozilmaydi). Parol chetidagi
+ *  bo'sh joy/yangi qator kesiladi: tekshiruvchi uni Zoom eslatmasidan nusxa
+ *  oladi, test parolida esa bo'sh joy yo'q. */
+export function checkZoomReviewCredentials(login: string, password: string): { ok: boolean; loginOk: boolean; passwordOk: boolean } {
+  if (!isZoomReviewEnabled()) return { ok: false, loginOk: false, passwordOk: false }
   const loginOk = crypto.timingSafeEqual(sha256(login.trim().toLowerCase()), sha256(REVIEW_LOGIN))
-  const passwordOk = crypto.timingSafeEqual(sha256(password), Buffer.from(REVIEW_PASSWORD_SHA256, "hex"))
-  return loginOk && passwordOk
+  const passwordOk = crypto.timingSafeEqual(sha256(password.trim()), Buffer.from(REVIEW_PASSWORD_SHA256, "hex"))
+  return { ok: loginOk && passwordOk, loginOk, passwordOk }
 }
 
 /* Parol tanlash hujumiga qarshi: bitta IP'dan 15 daqiqada 10 ta xato urinish */
