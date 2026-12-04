@@ -25,3 +25,7 @@ storage/
 
 # restore-auto-grades.ts --apply zaxira nusxalari
 restore-auto-grades-backup-*.json
+
+# Firebase (push) service account kaliti va boshqa maxfiy fayllar
+secrets/
+*service-account*.json
