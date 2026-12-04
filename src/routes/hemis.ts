@@ -4,6 +4,7 @@ import axios, { AxiosError } from "axios"
 import jwt from "jsonwebtoken"
 import archiver from "archiver"
 import { randomBytes } from "crypto"
+import https from "https"
 import fs from "fs"
 import path from "path"
 import { authMiddleware, AuthRequest } from "../middleware/auth"
@@ -146,6 +147,17 @@ const LMS_TOKEN_TTL = "30d"
 // ta'sir qilishi mumkin edi — endi belgilangan vaqtdan keyin aniq xato
 // bilan muvaffaqiyatsiz tugaydi.
 const HEMIS_TIMEOUT_MS = 20_000
+
+// OAuth token almashinuvi: production loglarida (2026-12-04) asosiy xato —
+// student.sies.uz/oauth/access-token 20 soniyada javob bermasligi (ECONNABORTED).
+// Birinchi urinish ko'proq kutadi, timeout bo'lsa bir marta yangi ulanishda
+// qayta uriniladi. Jami (28 + 1.5 + 20) nginx'ning 60 soniyalik chegarasiga sig'adi.
+const OAUTH_TOKEN_FIRST_TIMEOUT_MS = Number(process.env.HEMIS_OAUTH_TOKEN_TIMEOUT_MS) || 28_000
+const OAUTH_TOKEN_RETRY_TIMEOUT_MS = Number(process.env.HEMIS_OAUTH_TOKEN_RETRY_TIMEOUT_MS) || 20_000
+// OAuth so'rovlari keep-alive'siz — har biri yangi ulanishda. Node ≥19 global
+// agenti soketlarni qayta ishlatadi; oraliqdagi tarmoq qurilmasi jimgina uzgan
+// soketga yozilgan so'rov javobsiz "osilib" qoladi. Bir necha ms TLS evaziga shu yo'qoladi.
+const OAUTH_HTTPS_AGENT = new https.Agent({ keepAlive: false })
 
 // HEMIS login-bilan-bog'liq so'rovlarini (parol orqali kirish) navbatga
 // qo'yish — 1000+ talaba bir zumda "Kirish" bossa, hammasi bir vaqtda
@@ -1451,7 +1463,11 @@ async function hemisOAuthAccessToken(role: OAuthRole, code: string, redirectUri:
     let retryDelayMs = 0
     const release = await acquireHemisLoginSlot()
     try {
-      const { data } = await axios.post(tokenUrl, body.toString(), { headers, timeout: HEMIS_TIMEOUT_MS })
+      const { data } = await axios.post(tokenUrl, body.toString(), {
+        headers,
+        timeout: attempt === 1 ? OAUTH_TOKEN_FIRST_TIMEOUT_MS : OAUTH_TOKEN_RETRY_TIMEOUT_MS,
+        httpsAgent: OAUTH_HTTPS_AGENT,
+      })
       const payload = asRecord(asRecord(data).data || data)
       const accessToken = textValue(payload.access_token, payload.token)
       if (!accessToken) {
@@ -1473,7 +1489,10 @@ async function hemisOAuthAccessToken(role: OAuthRole, code: string, redirectUri:
       const oauthDescription = textValue(e?.response?.data?.error_description, e?.response?.data?.hint)
       const detail = `${status ?? e?.code ?? "no-status"} ${[oauthError, oauthDescription].filter(Boolean).join(" - ") || extractMessage(err)}`
       const kind = classifyOAuthTokenError(err)
-      const retryable = kind === "hemis_busy" || (kind === "hemis_unavailable" && isRetryableNetworkError(err))
+      // Timeout'dan keyin faqat BIR marta: HEMIS kodni kech bo'lsa ham ishlagan
+      // bo'lsa, qayta urinish tezda invalid_grant oladi (natija baribir shu edi)
+      const retryable = kind === "hemis_busy"
+        || (kind === "hemis_unavailable" && (isRetryableNetworkError(err) || (isTimeoutError(err) && attempt === 1)))
       console.warn(
         `[HEMIS oauth token debug] role=${role} attempt=${attempt} kind=${kind} url=${tokenUrl} status=${status} code=${e?.code ?? "-"} ms=${Date.now() - startedAt} fullResponseData=${JSON.stringify(e?.response?.data)}`
       )
@@ -1523,12 +1542,17 @@ function classifyOAuthTokenError(err: unknown): OAuthTokenErrorKind {
 }
 
 /** Kod HEMIS'ga yetib bormagan yoki gateway qaytargan xatolar — qayta urinish xavfsiz.
- *  Timeout (ECONNABORTED) bunga kirmaydi: HEMIS sekin bo'lsa yana 20 soniya kutish kerak emas. */
+ *  Timeout alohida (isTimeoutError) — u faqat bir marta qayta uriniladi. */
 function isRetryableNetworkError(err: unknown): boolean {
   const e = err as AxiosError
   const status = e?.response?.status
   if (status === 502 || status === 503 || status === 504) return true
   return !e?.response && ["ECONNRESET", "ECONNREFUSED", "EAI_AGAIN", "ENOTFOUND", "EPIPE"].includes(String(e?.code))
+}
+
+function isTimeoutError(err: unknown): boolean {
+  const e = err as AxiosError
+  return !e?.response && (e?.code === "ECONNABORTED" || e?.code === "ETIMEDOUT")
 }
 
 function oauthFieldsForRole(role: OAuthRole) {
@@ -1542,16 +1566,34 @@ async function hemisOAuthUser(oauthBase: string, accessToken: string, role: OAut
 
   // hemisOAuthAccessToken kabi — bu ham HEMIS'ga bizning server IP'imizdan
   // ketadigan so'rov, shu sabab xuddi shu navbatdan o'tadi.
-  const release = await acquireHemisLoginSlot()
-  try {
-    const { data } = await axios.get(`${oauthBase}/oauth/api/user`, {
-      params: { fields },
-      headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/json" },
-      timeout: HEMIS_TIMEOUT_MS,
-    })
-    return asRecord(asRecord(data).data || data)
-  } finally {
-    release()
+  // Token bilan GET — takrorlash xavfsiz: timeout/5xx/429'da bir marta qayta uriniladi.
+  for (let attempt = 1; ; attempt++) {
+    const startedAt = Date.now()
+    const release = await acquireHemisLoginSlot()
+    try {
+      const { data } = await axios.get(`${oauthBase}/oauth/api/user`, {
+        params: { fields },
+        headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/json" },
+        timeout: HEMIS_TIMEOUT_MS,
+        httpsAgent: OAUTH_HTTPS_AGENT,
+      })
+      if (attempt > 1) console.log(`[HEMIS oauth user] role=${role} ${attempt}-urinishda muvaffaqiyatli`)
+      return asRecord(asRecord(data).data || data)
+    } catch (err) {
+      const e = err as AxiosError
+      const status = e?.response?.status
+      const busy = isRateLimitedError(err)
+      const transient = busy || !e?.response || (status !== undefined && status >= 500)
+      console.warn(`[HEMIS oauth user debug] role=${role} attempt=${attempt} status=${status} code=${e?.code ?? "-"} ms=${Date.now() - startedAt}`)
+      if (!transient) throw err
+      if (attempt >= 2) {
+        const kind: OAuthTokenErrorKind = busy ? "hemis_busy" : "hemis_unavailable"
+        throw new HemisOAuthTokenError(kind, OAUTH_TOKEN_ERROR_MESSAGES[kind], [`user ${status ?? e?.code ?? "no-status"}`])
+      }
+    } finally {
+      release()
+    }
+    await new Promise((r) => setTimeout(r, 1_500))
   }
 }
 
