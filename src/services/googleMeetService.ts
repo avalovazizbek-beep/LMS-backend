@@ -1,3 +1,4 @@
+import { GOOGLE_STATE_SECRET, JWT_SECRET } from "../config/secrets"
 import crypto from "crypto"
 import axios, { AxiosError } from "axios"
 import jwt from "jsonwebtoken"
@@ -30,7 +31,6 @@ const GOOGLE_MEET_API_BASE = "https://meet.googleapis.com/v2"
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || ""
 const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || ""
 const GOOGLE_REDIRECT_URI = process.env.GOOGLE_REDIRECT_URI || ""
-const GOOGLE_STATE_SECRET = process.env.GOOGLE_STATE_SECRET || process.env.JWT_SECRET || "secret"
 const GOOGLE_MEET_SCOPES = (process.env.GOOGLE_MEET_SCOPES || "https://www.googleapis.com/auth/meetings.space.created")
 const GOOGLE_SCOPES = [GOOGLE_MEET_SCOPES, "openid", "email"].join(" ")
 const GOOGLE_TIMEOUT_MS = 15000
@@ -47,8 +47,9 @@ const ENCRYPTION_KEY: Buffer = (() => {
     const buf = Buffer.from(raw, "base64")
     if (buf.length === 32) return buf
   } catch { /* quyida fallback ishlatiladi */ }
-  console.warn("[google-meet] GOOGLE_TOKEN_ENCRYPTION_KEY to'g'ri sozlanmagan (32 bayt, base64) — vaqtinchalik zaif kalit ishlatilmoqda")
-  return crypto.createHash("sha256").update(raw || "insecure-dev-key-change-me").digest()
+  console.warn("[google-meet] GOOGLE_TOKEN_ENCRYPTION_KEY to'g'ri sozlanmagan (32 bayt, base64) — JWT_SECRET'dan hosil qilingan kalit ishlatilmoqda")
+  // Kalit berilmagan bo'lsa — ochiq kodda yozilgan so'z emas, JWT_SECRET'dan hosil qilinadi
+  return crypto.createHash("sha256").update(`google-meet-token:${JWT_SECRET}`).digest()
 })()
 
 function encrypt(plain: string): string {

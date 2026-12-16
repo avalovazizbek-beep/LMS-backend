@@ -1,3 +1,4 @@
+import { MEETING_JWT_SECRET } from "../config/secrets"
 import fs from "fs"
 import path from "path"
 import jwt from "jsonwebtoken"
@@ -101,7 +102,7 @@ export interface CreateMeetingInput {
   contentId?: number | null
 }
 
-const JWT_SECRET = process.env.MEETING_JWT_SECRET || process.env.JWT_SECRET || "secret"
+const JWT_SECRET = MEETING_JWT_SECRET
 
 /** Davomat vaqti (DAQIQA): talaba meetingga birinchi kirganidan keyin shuncha
  *  vaqt ichida Face ID orqali davomat olinadi, so'ng ("Avtomatik" rejimda)

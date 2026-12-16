@@ -1,3 +1,4 @@
+import { ZOOM_STATE_SECRET, JWT_SECRET } from "../config/secrets"
 import crypto from "crypto"
 import axios, { AxiosError } from "axios"
 import jwt from "jsonwebtoken"
@@ -23,7 +24,6 @@ const ZOOM_API_BASE = "https://api.zoom.us/v2"
 const ZOOM_CLIENT_ID = process.env.ZOOM_CLIENT_ID || ""
 const ZOOM_CLIENT_SECRET = process.env.ZOOM_CLIENT_SECRET || ""
 const ZOOM_REDIRECT_URI = process.env.ZOOM_REDIRECT_URI || ""
-const ZOOM_STATE_SECRET = process.env.ZOOM_STATE_SECRET || process.env.JWT_SECRET || "secret"
 // Zoom App → Features → Access → "Secret Token" (Event Subscription imzosi uchun)
 const ZOOM_WEBHOOK_SECRET_TOKEN = process.env.ZOOM_WEBHOOK_SECRET_TOKEN || ""
 const ZOOM_TIMEOUT_MS = 15000
@@ -42,8 +42,9 @@ const ENCRYPTION_KEY: Buffer = (() => {
   // Ishlab chiqarishda ZOOM_TOKEN_ENCRYPTION_KEY albatta to'g'ri 32-baytli
   // base64 kalit sifatida berilishi kerak — bu faqat kalit hali sozlanmagan
   // holatda serverni ishga tushishdan to'xtatib qo'ymaslik uchun zaxira.
-  console.warn("[zoom] ZOOM_TOKEN_ENCRYPTION_KEY to'g'ri sozlanmagan (32 bayt, base64) — vaqtinchalik zaif kalit ishlatilmoqda")
-  return crypto.createHash("sha256").update(raw || "insecure-dev-key-change-me").digest()
+  console.warn("[zoom] ZOOM_TOKEN_ENCRYPTION_KEY to'g'ri sozlanmagan (32 bayt, base64) — JWT_SECRET'dan hosil qilingan kalit ishlatilmoqda")
+  // Kalit berilmagan bo'lsa — ochiq kodda yozilgan so'z emas, JWT_SECRET'dan hosil qilinadi
+  return crypto.createHash("sha256").update(`zoom-token:${JWT_SECRET}`).digest()
 })()
 
 function encrypt(plain: string): string {

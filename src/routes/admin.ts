@@ -1,3 +1,4 @@
+import { JWT_SECRET } from "../config/secrets"
 import fs from "fs"
 import path from "path"
 import jwt from "jsonwebtoken"
@@ -110,7 +111,6 @@ function textVal(...args: unknown[]): string {
 // orqali qo'lda admin huquqi beradi. Qiymat serverdagi .env faylida
 // FIXED_ADMIN_HEMIS_ID sifatida saqlanadi (kodga hardcode qilinmaydi).
 const FIXED_ADMIN_HEMIS_ID = String(process.env.FIXED_ADMIN_HEMIS_ID ?? "").trim()
-const JWT_SECRET = process.env.JWT_SECRET || "secret"
 
 function extractHemisRoleCodes(employeeProfile: unknown): string[] {
   const profile = asRecord(employeeProfile)

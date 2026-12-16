@@ -1,3 +1,4 @@
+import { JWT_SECRET } from "../config/secrets"
 import { Request, Response, NextFunction } from "express"
 import jwt from "jsonwebtoken"
 import type { RowDataPacket } from "mysql2"
@@ -88,7 +89,7 @@ export function authMiddleware(req: AuthRequest, res: Response, next: NextFuncti
   }
 
   try {
-    const decoded = jwt.verify(raw, process.env.JWT_SECRET || "secret") as AuthUser
+    const decoded = jwt.verify(raw, JWT_SECRET) as AuthUser
     // HEMIS'da "Bekor qilingan" va admin bloklagan talaba — tokeni hali
     // amal qilsa ham (7–30 kun) hech qaysi sahifa ochilmaydi. Frontend shu
     // `code` bo'yicha "talabalar safidan chetlatilgansiz" oynasini ko'rsatadi.

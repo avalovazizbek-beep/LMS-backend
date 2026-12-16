@@ -1,3 +1,4 @@
+import { JWT_SECRET } from "../config/secrets"
 import { Router, Response, type Request as ExpressRequest } from "express"
 import type mysql from "mysql2/promise"
 import axios, { AxiosError } from "axios"
@@ -132,7 +133,6 @@ const EMPLOYEE_TYPES = (process.env.EMPLOYEE_TYPES || "")
   .split(",")
   .map((item) => item.trim().toLowerCase())
   .filter(Boolean)
-const JWT_SECRET = process.env.JWT_SECRET || "secret"
 // Ilgari 2 kun edi — sessionStorage bilan birga bu talabani har safar
 // brauzer/tab yopilganda (yoki 2 kundan keyin) qayta HEMIS orqali login
 // qilishga majburlar edi. Endi 30 kun: bir marta kirgan talaba deyarli

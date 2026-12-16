@@ -1,3 +1,4 @@
+import { JWT_SECRET } from "../config/secrets"
 import fs from "fs"
 import os from "os"
 import path from "path"
@@ -152,7 +153,6 @@ import { isSafeFileName, resolveInside, existingFileInside, escapeLike } from ".
 import { getTelegramConfig } from "../services/telegramConfig"
 
 const router = Router()
-const JWT_SECRET = process.env.JWT_SECRET || "secret"
 const MAX_UPLOAD_BYTES = Number(process.env.LOCAL_RESOURCE_MAX_BYTES || 2 * 1024 * 1024 * 1024)
 const ALLOWED_EXTENSIONS = new Set([
   ".mp4", ".webm", ".mov", ".mkv", ".avi",

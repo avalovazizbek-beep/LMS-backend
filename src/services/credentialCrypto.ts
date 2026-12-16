@@ -1,3 +1,4 @@
+import { HEMIS_CREDENTIALS_KEY } from "../config/secrets"
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from "crypto"
 
 /**
@@ -9,7 +10,7 @@ import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from "crypt
  * JWT_SECRET asosida hosil qilinadi (dev uchun qulay, lekin productionda
  * HEMIS_CREDENTIALS_KEY ni alohida o'rnatish tavsiya etiladi).
  */
-const SECRET = process.env.HEMIS_CREDENTIALS_KEY || process.env.JWT_SECRET || "insecure-dev-key"
+const SECRET = HEMIS_CREDENTIALS_KEY
 const KEY = scryptSync(SECRET, "hemis-credentials-v1", 32)
 
 export function encryptSecret(plainText: string): string {

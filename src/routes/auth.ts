@@ -1,3 +1,4 @@
+import { JWT_SECRET } from "../config/secrets"
 import { Router, Request, Response } from "express"
 import bcrypt from "bcryptjs"
 import jwt from "jsonwebtoken"
@@ -77,7 +78,7 @@ router.post("/login", (req: Request, res: Response): void => {
 
   const token = jwt.sign(
     { id: user.id, username: user.username, role: user.role },
-    process.env.JWT_SECRET || "secret",
+    JWT_SECRET,
     { expiresIn: "7d" }
   )
 
@@ -95,7 +96,7 @@ router.get("/me", (req: Request, res: Response): void => {
   try {
     const decoded = jwt.verify(
       authHeader.split(" ")[1],
-      process.env.JWT_SECRET || "secret"
+      JWT_SECRET
     ) as { id?: string; username?: string; fullName?: string; role?: string; hemisToken?: string; isEmployee?: boolean }
 
     // HEMIS foydalanuvchisi — JWT ichida hemisToken mavjud

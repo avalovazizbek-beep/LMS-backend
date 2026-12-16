@@ -1,4 +1,6 @@
 import "dotenv/config"
+// Maxfiy kalitlar tekshiruvi: JWT_SECRET bo'lmasa server shu yerda to'xtaydi
+import "./config/secrets"
 import http from "http"
 import express from "express"
 import cors from "cors"

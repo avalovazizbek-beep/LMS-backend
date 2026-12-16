@@ -1,3 +1,4 @@
+import { JWT_SECRET } from "../config/secrets"
 import fs from "fs"
 import path from "path"
 import jwt from "jsonwebtoken"
@@ -40,7 +41,6 @@ import { notifyMeetingCreated } from "../services/notificationScheduler"
 import { createAndSaveZoomMeeting, getMeetingZoomRow, getMeetingZoomRows, toPublicZoomInfo } from "../services/zoomService"
 import { createAndSaveGoogleMeetMeeting, getMeetingGoogleMeetRow, getMeetingGoogleMeetRows, toPublicGoogleMeetInfo } from "../services/googleMeetService"
 
-const JWT_SECRET = process.env.JWT_SECRET || "secret"
 const MAX_UPLOAD_BYTES = Number(process.env.LOCAL_RESOURCE_MAX_BYTES || 2 * 1024 * 1024 * 1024)
 
 const router = Router()

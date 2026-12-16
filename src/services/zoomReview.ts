@@ -1,3 +1,4 @@
+import { JWT_SECRET } from "../config/secrets"
 import crypto from "crypto"
 import jwt from "jsonwebtoken"
 import type { NextFunction, Request, Response } from "express"
@@ -21,7 +22,6 @@ import { addTeacherGroups, upsertGroups } from "./teachingStore"
    Shu hisob Google Play tekshiruvchisiga ham beriladi: mobil ilovadagi
    "Demo sign-in" xuddi shu /review-login'ga murojaat qiladi. ───────── */
 
-const JWT_SECRET = process.env.JWT_SECRET || "secret"
 const REVIEW_LOGIN = (process.env.ZOOM_REVIEW_LOGIN || "").trim().toLowerCase()
 const REVIEW_PASSWORD_SHA256 = (process.env.ZOOM_REVIEW_PASSWORD_SHA256 || "").trim().toLowerCase()
 

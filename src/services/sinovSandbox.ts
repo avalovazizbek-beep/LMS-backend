@@ -1,3 +1,4 @@
+import { JWT_SECRET } from "../config/secrets"
 import crypto from "crypto"
 import jwt from "jsonwebtoken"
 import type mysql from "mysql2/promise"
@@ -61,7 +62,6 @@ export async function withSinovControls<T extends { data: unknown }>(resource: s
    ham, eski tokenlar ham ishlamaydi. Talaba faqat SINOV-M-101 guruhida;
    HEMIS'ga so'rov ketmaydi (sinovGuard soxta profil / bo'sh javob beradi). */
 
-const JWT_SECRET = process.env.JWT_SECRET || "secret"
 export const SINOV_PASSWORD_SETTING = "sinov_student_password_sha256"
 
 function sha256(text: string): Buffer {
