@@ -70,6 +70,13 @@ function decrypt(payload: string): string {
   return Buffer.concat([decipher.update(enc), decipher.final()]).toString("utf8")
 }
 
+/** Kalit almashgandan keyin eski kalit bilan shifrlangan qiymatni ochib
+ *  bo'lmaydi — xato otmasdan null qaytaradi (o'qituvchi qayta ulaydi). */
+function tryDecrypt(payload: string | null | undefined): string | null {
+  if (!payload) return null
+  try { return decrypt(payload) } catch { return null }
+}
+
 /* ── OAuth "state" — CSRF himoyasi + callback'da qaysi o'qituvchi
    ulanayotganini bilish uchun (Zoom bilan bir xil naqsh: brauzer Google'ga
    o'tib qaytganda hech qanday Authorization header/cookie kelmaydi). ── */
@@ -201,7 +208,10 @@ export async function getValidAccessToken(teacherId: number): Promise<string | n
 
   const expiresAt = new Date(row.token_expires_at).getTime()
   if (Number.isFinite(expiresAt) && expiresAt - Date.now() > 2 * 60 * 1000) {
-    return decrypt(row.access_token_encrypted)
+    const token = tryDecrypt(row.access_token_encrypted)
+    if (token) return token
+    await pool.query("UPDATE google_meet_connections SET status = 'expired' WHERE teacher_id = ?", [teacherId])
+    return null
   }
 
   try {

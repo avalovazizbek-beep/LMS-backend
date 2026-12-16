@@ -65,6 +65,14 @@ function decrypt(payload: string): string {
   return Buffer.concat([decipher.update(enc), decipher.final()]).toString("utf8")
 }
 
+/** Kalit almashgandan keyin (masalan server qayta qurilganda) eski kalit bilan
+ *  shifrlangan qiymatni ochib bo'lmaydi. Xato otib butun ro'yxatni (masalan
+ *  uchrashuvlar sahifasini) yiqitmaslik uchun null qaytaradi. */
+function tryDecrypt(payload: string | null | undefined): string | null {
+  if (!payload) return null
+  try { return decrypt(payload) } catch { return null }
+}
+
 /* ── OAuth "state" — CSRF himoyasi + callback'da qaysi o'qituvchi
    ulanayotganini bilish uchun (brauzer Zoom'ga o'tib qaytganda hech qanday
    Authorization header/cookie kelmaydi, shu sabab bu ma'lumot state ichida
@@ -223,7 +231,11 @@ export async function getValidAccessToken(teacherId: number): Promise<string | n
   // 2 daqiqalik zaxira — so'rov Zoom'ga yetib borguncha token muddati
   // tugab qolishining oldini oladi.
   if (Number.isFinite(expiresAt) && expiresAt - Date.now() > 2 * 60 * 1000) {
-    return decrypt(row.access_token_encrypted)
+    const token = tryDecrypt(row.access_token_encrypted)
+    if (token) return token
+    // Eski kalit bilan shifrlangan — o'qituvchi Zoom'ni qayta ulashi kerak
+    await pool.query("UPDATE zoom_connections SET status = 'expired' WHERE teacher_id = ?", [teacherId])
+    return null
   }
 
   try {
@@ -511,7 +523,7 @@ export function toPublicZoomInfo(row: MeetingZoomRow | null, canManage: boolean)
     status: row.status,
     meetingId: row.zoom_meeting_id,
     joinUrl: row.zoom_join_url,
-    startUrl: canManage && row.zoom_start_url_encrypted ? decrypt(row.zoom_start_url_encrypted) : null,
+    startUrl: canManage ? tryDecrypt(row.zoom_start_url_encrypted) : null,
     password: row.zoom_password,
     errorMessage: row.status === "failed" ? row.error_message : null,
   }
