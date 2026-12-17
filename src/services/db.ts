@@ -1209,6 +1209,17 @@ export async function initDatabase() {
   // "Javob talab qilinsin" — xodimlarga e'lon: javob yozmaguncha yopilmaydi
   await execIgnoreDuplicate(`ALTER TABLE lms_announcements ADD COLUMN require_reply TINYINT(1) NOT NULL DEFAULT 0 AFTER audience`)
 
+  // Rejalashtirish (2026-12-17): e'lon shu vaqtda ochiladi va shu vaqtda o'zi
+  // yopiladi. NULL — cheklov yo'q (eski e'lonlar avvalgidek ko'rinadi)
+  await execIgnoreDuplicate(`ALTER TABLE lms_announcements ADD COLUMN starts_at DATETIME NULL AFTER is_active`)
+  await execIgnoreDuplicate(`ALTER TABLE lms_announcements ADD COLUMN ends_at DATETIME NULL AFTER starts_at`)
+  // Muhim (ro'yxat boshida, qizil belgi), qoralama, havola tugmasi va bildirishnoma
+  await execIgnoreDuplicate(`ALTER TABLE lms_announcements ADD COLUMN is_important TINYINT(1) NOT NULL DEFAULT 0 AFTER ends_at`)
+  await execIgnoreDuplicate(`ALTER TABLE lms_announcements ADD COLUMN is_draft TINYINT(1) NOT NULL DEFAULT 0 AFTER is_important`)
+  await execIgnoreDuplicate(`ALTER TABLE lms_announcements ADD COLUMN link_url VARCHAR(1000) NULL AFTER message`)
+  await execIgnoreDuplicate(`ALTER TABLE lms_announcements ADD COLUMN notify TINYINT(1) NOT NULL DEFAULT 0 AFTER is_draft`)
+  await execIgnoreDuplicate(`ALTER TABLE lms_announcements ADD COLUMN notified_at DATETIME NULL AFTER notify`)
+
   await exec(`
     CREATE TABLE IF NOT EXISTS lms_announcement_replies (
       id              INT AUTO_INCREMENT PRIMARY KEY,
@@ -1224,6 +1235,33 @@ export async function initDatabase() {
         REFERENCES lms_announcements(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
   `)
+
+  // E'lonni kim ko'rgani (bir foydalanuvchi — bir marta). Yopish yozuvidan farqi:
+  // e'lon qayta yuborilganda o'chmaydi, shuning uchun ko'rishlar soni to'g'ri qoladi
+  await exec(`
+    CREATE TABLE IF NOT EXISTS lms_announcement_views (
+      announcement_id INT NOT NULL,
+      user_role       VARCHAR(20) NOT NULL,
+      user_id         INT NOT NULL,
+      seen_at         TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (announcement_id, user_role, user_id),
+      CONSTRAINT fk_view_announcement FOREIGN KEY (announcement_id)
+        REFERENCES lms_announcements(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+  `)
+  {
+    // Bir martalik: eski e'lonlarni yopgan yoki javob yozganlar ularni ko'rgan
+    const [seen] = await pool.query<mysql.RowDataPacket[]>("SELECT 1 FROM lms_announcement_views LIMIT 1")
+    if (!seen.length) {
+      await exec(`
+        INSERT IGNORE INTO lms_announcement_views (announcement_id, user_role, user_id, seen_at)
+        SELECT d.announcement_id, IF(d.user_role = '' AND a.audience <> 'all', a.audience, d.user_role), d.user_id, d.dismissed_at
+        FROM lms_announcement_dismissals d JOIN lms_announcements a ON a.id = d.announcement_id`)
+      await exec(`
+        INSERT IGNORE INTO lms_announcement_views (announcement_id, user_role, user_id, seen_at)
+        SELECT announcement_id, user_role, user_id, created_at FROM lms_announcement_replies`)
+    }
+  }
 
   // ── Bildirishnomalar (Xabarnomalar) — egasi (rol + ID) bo'yicha ──
   // Avval server xotirasida (massivda) turardi: qayta ishga tushganda
@@ -1509,7 +1547,9 @@ export async function initDatabase() {
       ('attendance_mode', 'auto'),
       ('certificate_auto', '1'),
       ('certificate_topic_goal', '15'),
-      ('certificate_parts', 'media,presentation,guide,check')
+      ('certificate_parts', 'media,presentation,guide,check'),
+      ('winter_enabled', '1'),
+      ('winter_speed', '5')
   `)
 
   // Oraliq nazoratning jurnaldagi o'rni (ON1/ON2) 2026-10-20 dan `kind`da

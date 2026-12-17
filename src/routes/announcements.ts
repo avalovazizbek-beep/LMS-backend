@@ -1,7 +1,7 @@
 import { Router, Response } from "express"
 import { authMiddleware, AuthRequest } from "../middleware/auth"
 import { teacherUserId, studentUserId } from "../services/teachingStore"
-import { getAnnouncement, listActiveForUser, listActiveForAudience, dismissForUser, saveReply, type AnnouncementRecord } from "../services/announcementStore"
+import { getAnnouncement, listActiveForUser, listActiveForAudience, dismissForUser, markSeen, saveReply, isAnnouncementLive, type AnnouncementRecord } from "../services/announcementStore"
 import { isAdminUser } from "./admin"
 import { bumpGroupedSafe } from "../services/notificationStore"
 import { streamPrivateFile } from "./teaching"
@@ -21,7 +21,10 @@ function toPublicShape(a: AnnouncementRecord & { replied?: boolean }) {
     audience: a.audience,
     requireReply: a.requireReply,
     replied: !!a.replied,
-    createdAt: a.createdAt,
+    isImportant: a.isImportant,
+    linkUrl: a.linkUrl,
+    // Rejalashtirilgan e'londa foydalanuvchi uchun sana — ochilgan vaqti
+    createdAt: a.startsAt ?? a.createdAt,
     file: a.file
       ? {
           url: `/api/announcements/${a.id}/file`,
@@ -53,6 +56,14 @@ router.get("/guide", async (req: AuthRequest, res: Response): Promise<void> => {
   res.json({ success: true, data: items.map(toPublicShape) })
 })
 
+/* ── POST /api/announcements/seen — e'lon ekranda ko'rsatildi ("Ko'rildi" hisobi) ── */
+router.post("/seen", async (req: AuthRequest, res: Response): Promise<void> => {
+  const role = req.user?.role
+  const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(Number).filter(Number.isFinite) : []
+  if (role === "student" || role === "employee") await markSeen(role, currentUserId(req), ids)
+  res.json({ success: true })
+})
+
 /* ── POST /api/announcements/dismiss — bir yoki bir nechta e'lonni yopish ── */
 router.post("/dismiss", async (req: AuthRequest, res: Response): Promise<void> => {
   const body = req.body || {}
@@ -76,7 +87,7 @@ router.post("/:id/reply", async (req: AuthRequest, res: Response): Promise<void>
   if (text.length > 2000) { res.status(400).json({ success: false, message: "Javob juda uzun (2000 belgigacha)" }); return }
 
   const announcement = await getAnnouncement(id)
-  const targeted = announcement?.isActive && (announcement.audience === "all" || announcement.audience === role)
+  const targeted = announcement && isAnnouncementLive(announcement) && (announcement.audience === "all" || announcement.audience === role)
   if (!announcement || !targeted) { res.status(404).json({ success: false, message: "E'lon topilmadi" }); return }
   if (!announcement.requireReply) { res.status(400).json({ success: false, message: "Bu e'longa javob talab qilinmagan" }); return }
 
@@ -107,7 +118,7 @@ router.get("/:id/file", async (req: AuthRequest, res: Response): Promise<void> =
   if (!announcement || !announcement.file) { res.status(404).json({ success: false, message: "Fayl topilmadi" }); return }
 
   const admin = await isAdminUser(req)
-  const targeted = announcement.isActive && (announcement.audience === "all" || announcement.audience === req.user?.role)
+  const targeted = isAnnouncementLive(announcement) && (announcement.audience === "all" || announcement.audience === req.user?.role)
   if (!admin && !targeted) { res.status(403).json({ success: false, message: "Ruxsat yo'q" }); return }
 
   streamPrivateFile(req, res, announcement.file.relativePath, announcement.file.originalName, announcement.file.mimeType)

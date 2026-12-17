@@ -24,17 +24,23 @@ import {
 import { computeMiScores, computePeriodCells, pickPeriodExams, MUSTAQIL_CONTROL, type PeriodKey } from "../services/periodGrades"
 import {
   listAllForAdmin as listAllAnnouncements,
-  createTextOnly as createTextOnlyAnnouncement,
-  createWithFile as createAnnouncementWithFile,
+  createAnnouncement,
+  runAnnouncementNotifications,
   updateAnnouncement,
   toggleActive as toggleAnnouncementActive,
+  replaceAnnouncementFile,
+  clearDismissals as clearAnnouncementDismissals,
+  getAnnouncement,
   deleteAnnouncement,
   announcementUploadsDir,
   sanitizeAnnouncementFilename,
   mediaKindFromMime,
   listReplies as listAnnouncementReplies,
   type AnnouncementAudience,
+  type AnnouncementFile,
+  type AnnouncementOptions,
 } from "../services/announcementStore"
+import { WINTER_KEYS, isWinterKey, normalizeWinterValue, resetSiteEffectsCache } from "../services/siteEffects"
 import { fetchMasofaviyGroupsWithStudentCounts } from "./hemis"
 import { notifySafe } from "../services/notificationStore"
 import { getHemisSyncStatus, getHemisSyncLog } from "../services/db"
@@ -1311,6 +1317,7 @@ router.put("/settings", requirePermission("settings", "edit"), async (req: AuthR
     "face_block_threshold", "face_practice_required", "face_terminate", "tab_leave_limit", "test_max_attempts", "meeting_attendance_minutes", "attendance_mode",
     "certificate_auto", "certificate_topic_goal", "certificate_parts",
     "platform_attendance_minutes", "platform_meeting_percent",
+    ...WINTER_KEYS,
     TELEGRAM_CHAT_KEY,
   ])
   const applied: Record<string, string> = {}
@@ -1345,6 +1352,14 @@ router.put("/settings", requirePermission("settings", "edit"), async (req: AuthR
         return
       }
     }
+    if (isWinterKey(key)) {
+      const normalized = normalizeWinterValue(key, value)
+      if (normalized === null) {
+        res.status(400).json({ success: false, message: "Qor tezligi 1 dan 10 gacha bo'lishi kerak" })
+        return
+      }
+      value = normalized
+    }
     if (key === "tab_leave_limit") {
       const n = Number(value)
       if (!Number.isInteger(n) || n < 1 || n > 20) {
@@ -1373,6 +1388,7 @@ router.put("/settings", requirePermission("settings", "edit"), async (req: AuthR
     )
     applied[key] = value
   }
+  if (Object.keys(applied).some(isWinterKey)) resetSiteEffectsCache()
   void logAudit(req, "settings.update", "settings", null, applied)
   // Talab yumshatilgan bo'lsa — shartga yetgan o'qituvchilar darhol oladi
   if (Object.keys(applied).some((k) => k.startsWith("certificate_"))) {
@@ -2966,9 +2982,108 @@ function validAudience(value: unknown): AnnouncementAudience | null {
   return value === "student" || value === "employee" || value === "all" ? value : null
 }
 
+/** Qo'shimcha sozlamalar (JSON tanasi yoki yuklash so'rovining query'si):
+    kalit yuborilmagan — tegilmaydi; bo'sh sana/havola — olib tashlanadi.
+    Noto'g'ri qiymat bo'lsa xato matni qaytadi. */
+function parseAnnouncementOptions(src: Record<string, unknown>): AnnouncementOptions | string {
+  const out: AnnouncementOptions = {}
+  for (const key of ["startsAt", "endsAt"] as const) {
+    if (src[key] === undefined) continue
+    const raw = src[key] === null ? "" : String(src[key]).trim()
+    if (!raw) { out[key] = null; continue }
+    const date = new Date(raw)
+    if (Number.isNaN(date.getTime())) return key === "startsAt" ? "Ochilish vaqti noto'g'ri" : "Tugash vaqti noto'g'ri"
+    out[key] = date
+  }
+  for (const key of ["isImportant", "isDraft", "notify"] as const) {
+    if (src[key] !== undefined) out[key] = src[key] === true || src[key] === "1" || src[key] === "true"
+  }
+  if (src.linkUrl !== undefined) {
+    const raw = src.linkUrl === null ? "" : String(src.linkUrl).trim()
+    if (!raw) out.linkUrl = null
+    else {
+      // "lms.sies.uz/..." ham qabul qilinadi; javascript: kabi sxemalar — yo'q
+      const url = (() => { try { return new URL(/^[a-z][a-z0-9+.-]*:/i.test(raw) ? raw : `https://${raw}`) } catch { return null } })()
+      if (!url || !/^https?:$/.test(url.protocol) || !url.hostname.includes(".") || url.href.length > 1000) return "Havola noto'g'ri (https://... ko'rinishida bo'lsin)"
+      out.linkUrl = url.href
+    }
+  }
+  return out
+}
+
+const WINDOW_ORDER_ERROR = "Tugash vaqti ochilish vaqtidan keyin bo'lishi kerak"
+function windowOrderInvalid(startsAt?: Date | string | null, endsAt?: Date | string | null): boolean {
+  return !!startsAt && !!endsAt && new Date(endsAt).getTime() <= new Date(startsAt).getTime()
+}
+
+/** So'rov tanasidagi xom faylni diskka yozadi. Xato bo'lsa javobni o'zi
+    yuboradi va null qaytaradi (yarim yozilgan fayl o'chiriladi). */
+function receiveAnnouncementFile(req: AuthRequest, res: Response): Promise<{ file: AnnouncementFile; discard: () => void } | null> {
+  return new Promise((resolve) => {
+    const originalName = textVal(String(req.query.filename ?? ""), String(req.headers["x-file-name"] ?? "")) || "file"
+    const ext = path.extname(originalName).toLowerCase()
+    if (ext && ANNOUNCEMENT_BLOCKED_EXTENSIONS.has(ext)) {
+      res.status(400).json({ success: false, message: "Bu turdagi fayl yuklab bo'lmaydi" })
+      resolve(null)
+      return
+    }
+    if (Number(req.headers["content-length"] || 0) > ANNOUNCEMENT_MAX_BYTES) {
+      res.status(413).json({ success: false, message: "Fayl hajmi juda katta" })
+      resolve(null)
+      return
+    }
+
+    const mimeType = safeMimeType(originalName)
+    const storedName = sanitizeAnnouncementFilename(originalName)
+    const absolutePath = path.join(announcementUploadsDir(), storedName)
+    const stream = fs.createWriteStream(absolutePath)
+    const discard = () => fs.rm(absolutePath, { force: true }, () => undefined)
+    let written = 0
+    let done = false
+
+    function fail(status: number, msg: string) {
+      if (done) return
+      done = true
+      req.unpipe(stream)
+      stream.destroy()
+      discard()
+      res.status(status).json({ success: false, message: msg })
+      resolve(null)
+    }
+
+    req.on("data", (chunk: Buffer) => {
+      written += chunk.length
+      if (written > ANNOUNCEMENT_MAX_BYTES) fail(413, "Fayl hajmi juda katta")
+    })
+    req.on("error", () => fail(400, "Fayl yuklashda xatolik"))
+    stream.on("error", () => fail(500, "Fayl saqlanmadi"))
+    stream.on("finish", () => {
+      if (done) return
+      done = true
+      resolve({
+        file: {
+          fileName: storedName,
+          originalName,
+          mimeType,
+          size: written,
+          relativePath: `announcements/${storedName}`,
+          mediaKind: mediaKindFromMime(mimeType),
+        },
+        discard,
+      })
+    })
+    req.pipe(stream)
+  })
+}
+
 router.get("/announcements", adminOnly, async (_req: AuthRequest, res: Response) => {
   res.json({ success: true, data: await listAllAnnouncements() })
 })
+
+/** Yangi/yoqilgan e'lon xabari navbatdagi daqiqani kutmasin (xato bo'lsa rejalashtiruvchi qayta uradi) */
+function notifyAnnouncementsSoon(): void {
+  runAnnouncementNotifications().catch((err) => console.warn("[announcement] bildirishnoma:", (err as Error)?.message ?? err))
+}
 
 router.post("/announcements", requirePermission("announcements", "create"), async (req: AuthRequest, res: Response): Promise<void> => {
   const body = req.body || {}
@@ -2977,103 +3092,73 @@ router.post("/announcements", requirePermission("announcements", "create"), asyn
   const title = textVal(body.title)
   const message = textVal(body.message)
   if (!title && !message) { res.status(400).json({ success: false, message: "Sarlavha yoki matn kiritilishi kerak" }); return }
+  const options = parseAnnouncementOptions(body)
+  if (typeof options === "string") { res.status(400).json({ success: false, message: options }); return }
+  if (windowOrderInvalid(options.startsAt, options.endsAt)) { res.status(400).json({ success: false, message: WINDOW_ORDER_ERROR }); return }
 
-  const record = await createTextOnlyAnnouncement({
+  const record = await createAnnouncement({
     title: title || undefined,
     message: message || undefined,
     audience,
     // Javob faqat xodimlardan so'raladi
     requireReply: audience === "employee" && body.requireReply === true,
+    ...options,
     createdByUserId: announcementCreatorId(req),
     createdByName: announcementCreatorName(req),
   })
-  void logAudit(req, "announcement.create", "announcements", String(record.id), { audience, requireReply: record.requireReply })
+  void logAudit(req, "announcement.create", "announcements", String(record.id), { audience, requireReply: record.requireReply, startsAt: record.startsAt, endsAt: record.endsAt })
   res.status(201).json({ success: true, data: record })
+  notifyAnnouncementsSoon()
 })
 
-router.post("/announcements/upload", requirePermission("announcements", "create"), (req: AuthRequest, res: Response): void => {
+router.post("/announcements/upload", requirePermission("announcements", "create"), async (req: AuthRequest, res: Response): Promise<void> => {
   const audience = validAudience(req.query.audience || req.headers["x-announcement-audience"])
   if (!audience) { res.status(400).json({ success: false, message: "audience noto'g'ri" }); return }
-
-  const originalName = textVal(String(req.query.filename ?? ""), String(req.headers["x-file-name"] ?? "")) || "file"
-  const ext = path.extname(originalName).toLowerCase()
-  if (ext && ANNOUNCEMENT_BLOCKED_EXTENSIONS.has(ext)) {
-    res.status(400).json({ success: false, message: "Bu turdagi fayl yuklab bo'lmaydi" })
-    return
-  }
-
-  const contentLength = Number(req.headers["content-length"] || 0)
-  if (contentLength > ANNOUNCEMENT_MAX_BYTES) {
-    res.status(413).json({ success: false, message: "Fayl hajmi juda katta" })
-    return
-  }
+  const options = parseAnnouncementOptions(req.query as Record<string, unknown>)
+  if (typeof options === "string") { res.status(400).json({ success: false, message: options }); return }
+  if (windowOrderInvalid(options.startsAt, options.endsAt)) { res.status(400).json({ success: false, message: WINDOW_ORDER_ERROR }); return }
 
   const title = textVal(String(req.query.title ?? ""), String(req.headers["x-announcement-title"] ?? ""))
   const message = textVal(String(req.query.message ?? ""), String(req.headers["x-announcement-message"] ?? ""))
   const requireReply = audience === "employee" && String(req.query.requireReply ?? "") === "1"
-  const mimeType = safeMimeType(originalName)
 
-  const storedName = sanitizeAnnouncementFilename(originalName)
-  const relativePath = `announcements/${storedName}`
-  const absolutePath = path.join(announcementUploadsDir(), storedName)
-  const stream = fs.createWriteStream(absolutePath)
-  let written = 0
-  let done = false
-
-  function fail(status: number, msg: string) {
-    if (done) return
-    done = true
-    req.unpipe(stream)
-    stream.destroy()
-    fs.rm(absolutePath, { force: true }, () => undefined)
-    res.status(status).json({ success: false, message: msg })
+  const received = await receiveAnnouncementFile(req, res)
+  if (!received) return
+  try {
+    const record = await createAnnouncement({
+      title: title || undefined,
+      message: message || undefined,
+      audience,
+      requireReply,
+      ...options,
+      createdByUserId: announcementCreatorId(req),
+      createdByName: announcementCreatorName(req),
+      file: received.file,
+    })
+    void logAudit(req, "announcement.create", "announcements", String(record.id), { audience, hasFile: true, startsAt: record.startsAt, endsAt: record.endsAt })
+    res.status(201).json({ success: true, data: record })
+    notifyAnnouncementsSoon()
+  } catch {
+    received.discard()
+    res.status(500).json({ success: false, message: "E'lon saqlanmadi" })
   }
-
-  req.on("data", (chunk: Buffer) => {
-    written += chunk.length
-    if (written > ANNOUNCEMENT_MAX_BYTES) fail(413, "Fayl hajmi juda katta")
-  })
-  req.on("error", () => fail(400, "Fayl yuklashda xatolik"))
-  stream.on("error", () => fail(500, "Fayl saqlanmadi"))
-
-  stream.on("finish", async () => {
-    if (done) return
-    done = true
-    try {
-      const record = await createAnnouncementWithFile({
-        title: title || undefined,
-        message: message || undefined,
-        audience,
-        requireReply,
-        createdByUserId: announcementCreatorId(req),
-        createdByName: announcementCreatorName(req),
-        file: {
-          fileName: storedName,
-          originalName,
-          mimeType,
-          size: written,
-          relativePath,
-          mediaKind: mediaKindFromMime(mimeType),
-        },
-      })
-      void logAudit(req, "announcement.create", "announcements", String(record.id), { audience, hasFile: true })
-      res.status(201).json({ success: true, data: record })
-    } catch {
-      fs.rm(absolutePath, { force: true }, () => undefined)
-      res.status(500).json({ success: false, message: "E'lon saqlanmadi" })
-    }
-  })
-
-  req.pipe(stream)
 })
 
+/* ── PUT /api/admin/announcements/:id — tahrirlash. Yuborilgan maydonlargina
+   o'zgaradi. removeFile — biriktirilgan faylni olib tashlash; resurface —
+   e'lonni avval yopib qo'yganlarga ham yana ko'rsatish ────────────────── */
 router.put("/announcements/:id", requirePermission("announcements", "edit"), async (req: AuthRequest, res: Response): Promise<void> => {
   const id = Number(req.params.id)
   if (!Number.isFinite(id)) { res.status(400).json({ success: false, message: "Noto'g'ri ID" }); return }
   const body = req.body || {}
-  const patch: { title?: string | null; message?: string | null; audience?: AnnouncementAudience; requireReply?: boolean } = {}
-  if (typeof body.title === "string") patch.title = body.title || null
-  if (typeof body.message === "string") patch.message = body.message || null
+  const current = await getAnnouncement(id)
+  if (!current) { res.status(404).json({ success: false, message: "E'lon topilmadi" }); return }
+
+  const options = parseAnnouncementOptions(body)
+  if (typeof options === "string") { res.status(400).json({ success: false, message: options }); return }
+  const patch: Parameters<typeof updateAnnouncement>[1] = { ...options }
+  if (typeof body.title === "string") patch.title = body.title.trim() || null
+  if (typeof body.message === "string") patch.message = body.message.trim() || null
   const audience = validAudience(body.audience)
   if (body.audience !== undefined) {
     if (!audience) { res.status(400).json({ success: false, message: "audience noto'g'ri" }); return }
@@ -3081,12 +3166,45 @@ router.put("/announcements/:id", requirePermission("announcements", "edit"), asy
   }
   if (typeof body.requireReply === "boolean") patch.requireReply = body.requireReply
   // Javob talabi faqat xodimlarga e'londa ma'noli
-  if (patch.audience && patch.audience !== "employee") patch.requireReply = false
+  if ((patch.audience ?? current.audience) !== "employee") patch.requireReply = false
 
-  const record = await updateAnnouncement(id, patch)
-  if (!record) { res.status(404).json({ success: false, message: "E'lon topilmadi" }); return }
-  void logAudit(req, "announcement.update", "announcements", String(id), patch)
-  res.json({ success: true, data: record })
+  const startsAt = patch.startsAt === undefined ? current.startsAt : patch.startsAt
+  const endsAt = patch.endsAt === undefined ? current.endsAt : patch.endsAt
+  if (windowOrderInvalid(startsAt, endsAt)) { res.status(400).json({ success: false, message: WINDOW_ORDER_ERROR }); return }
+  const removeFile = body.removeFile === true && !!current.file
+  const hasTitle = patch.title === undefined ? current.title : patch.title
+  const hasMessage = patch.message === undefined ? current.message : patch.message
+  if (!hasTitle && !hasMessage && (removeFile || !current.file)) {
+    res.status(400).json({ success: false, message: "Sarlavha, matn yoki fayldan kamida bittasi bo'lishi kerak" })
+    return
+  }
+
+  const resurface = body.resurface === true
+  if (resurface && (patch.notify ?? current.notify)) patch.renotify = true
+  await updateAnnouncement(id, patch)
+  if (removeFile) await replaceAnnouncementFile(id, null)
+  if (resurface) await clearAnnouncementDismissals(id)
+  void logAudit(req, "announcement.update", "announcements", String(id), { ...patch, ...(removeFile ? { removeFile } : {}), ...(resurface ? { resurface } : {}) })
+  res.json({ success: true, data: await getAnnouncement(id) })
+  notifyAnnouncementsSoon()
+})
+
+/* ── POST /api/admin/announcements/:id/file — biriktirilgan faylni almashtirish ── */
+router.post("/announcements/:id/file", requirePermission("announcements", "edit"), async (req: AuthRequest, res: Response): Promise<void> => {
+  const id = Number(req.params.id)
+  if (!Number.isFinite(id)) { res.status(400).json({ success: false, message: "Noto'g'ri ID" }); return }
+  if (!(await getAnnouncement(id))) { res.status(404).json({ success: false, message: "E'lon topilmadi" }); return }
+  const received = await receiveAnnouncementFile(req, res)
+  if (!received) return
+  try {
+    const record = await replaceAnnouncementFile(id, received.file)
+    if (!record) throw new Error("E'lon topilmadi")
+    void logAudit(req, "announcement.file", "announcements", String(id), { fileName: received.file.originalName, size: received.file.size })
+    res.json({ success: true, data: record })
+  } catch {
+    received.discard()
+    res.status(500).json({ success: false, message: "Fayl saqlanmadi" })
+  }
 })
 
 /* ── GET /api/admin/announcements/:id/replies — e'longa yozilgan javoblar ── */
@@ -3103,6 +3221,7 @@ router.patch("/announcements/:id/toggle", requirePermission("announcements", "ed
   if (!record) { res.status(404).json({ success: false, message: "E'lon topilmadi" }); return }
   void logAudit(req, "announcement.toggle", "announcements", String(id), { isActive: record.isActive })
   res.json({ success: true, data: record })
+  if (record.isActive) notifyAnnouncementsSoon()
 })
 
 router.delete("/announcements/:id", requirePermission("announcements", "delete"), async (req: AuthRequest, res: Response): Promise<void> => {
