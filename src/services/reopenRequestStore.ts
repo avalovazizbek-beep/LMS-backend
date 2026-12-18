@@ -1,5 +1,5 @@
 import type mysql from "mysql2/promise"
-import { pool, fromMysqlDate } from "./db"
+import { pool, fromMysqlDate, toMysqlDate } from "./db"
 
 /**
  * Oraliq nazorat va mustaqil ishni qayta ochish so'rovlari (2026-11-27).
@@ -13,11 +13,23 @@ import { pool, fromMysqlDate } from "./db"
  *    javobsiz qolgan so'rovlar "muddati o'tdi" bo'ladi.
  *  - 10 kundan keyin nazorat o'qituvchi sahifasida avtomatik "Arxiv"ga o'tadi
  *    (hech narsa o'chirilmaydi — faqat ro'yxat ajratiladi, frontendda).
+ *
+ * 2-qayta topshirish (2026-12-18): 5 kunlik oyna yopilgach, muddatdan keyin
+ * 30 kungacha o'qituvchi o'sha nazoratning o'zida yana so'rov yuboradi
+ * (yangi nazorat yaratilmaydi). Admin tasdiqlaganda ruxsat qachongacha
+ * amal qilishini o'zi qo'yadi. Har talabaga bir nazorat bo'yicha bir marta.
+ * Guruh muddati baribir o'zgartirilmaydi.
  */
 
 export const REOPEN_WINDOW_DAYS = 5
 export const ARCHIVE_AFTER_DAYS = 10
+export const SECOND_RETAKE_DAYS = 30
+/** Admin 2-qayta topshirish ruxsatiga qo'yadigan muddat: tasdiqlashdan
+    keyin ko'pi bilan shuncha kun */
+export const SECOND_RETAKE_MAX_OPEN_DAYS = 30
 const DAY_MS = 24 * 60 * 60 * 1000
+
+export type ReopenRound = 1 | 2
 
 export interface ReopenWindow {
   /** Nazorat muddati (null — muddatsiz, oyna doim ochiq) */
@@ -26,28 +38,45 @@ export interface ReopenWindow {
   closesAt: string | null
   /** Shu paytdan keyin o'qituvchi sahifasida "Arxiv"da (muddat + 10 kun) */
   archiveAt: string | null
+  /** Shu paytgacha 2-qayta topshirishni so'rash mumkin (muddat + 30 kun) */
+  secondClosesAt: string | null
   /** Muddat o'tganmi */
   ended: boolean
   /** Qayta ochish mumkinmi (so'rov yuborish va tasdiqlash) */
   open: boolean
+  /** 5 kunlik oyna yopilgan, lekin 2-qayta topshirish hali mumkin */
+  secondOpen: boolean
+  /** Hozir qaysi bosqichda so'rash mumkin: 1, 2 yoki hech qaysi (null) */
+  round: ReopenRound | null
   archived: boolean
 }
 
 export function reopenWindow(deadline: string | null, now = Date.now()): ReopenWindow {
   const d = deadline ? new Date(deadline).getTime() : NaN
   if (!Number.isFinite(d)) {
-    return { deadline: null, closesAt: null, archiveAt: null, ended: false, open: true, archived: false }
+    return { deadline: null, closesAt: null, archiveAt: null, secondClosesAt: null, ended: false, open: true, secondOpen: false, round: 1, archived: false }
   }
   const closes = d + REOPEN_WINDOW_DAYS * DAY_MS
   const archive = d + ARCHIVE_AFTER_DAYS * DAY_MS
+  const second = d + SECOND_RETAKE_DAYS * DAY_MS
+  const open = now <= closes
+  const secondOpen = !open && now <= second
   return {
     deadline: new Date(d).toISOString(),
     closesAt: new Date(closes).toISOString(),
     archiveAt: new Date(archive).toISOString(),
+    secondClosesAt: new Date(second).toISOString(),
     ended: now > d,
-    open: now <= closes,
+    open,
+    secondOpen,
+    round: open ? 1 : secondOpen ? 2 : null,
     archived: now > archive,
   }
+}
+
+/** Shu bosqichdagi so'rov hali yuborilishi / tasdiqlanishi mumkinmi */
+export function roundStillOpen(win: ReopenWindow, round: ReopenRound): boolean {
+  return round === 2 ? win.secondOpen : win.open
 }
 
 export type ReopenStatus = "pending" | "approved" | "rejected" | "cancelled" | "expired"
@@ -71,6 +100,10 @@ export interface ReopenRequest {
   reviewedAt: string | null
   grantedCount: number
   createdAt: string
+  /** 1 — oddiy qayta ochish (5 kun ichida), 2 — 2-qayta topshirish (30 kungacha) */
+  round: ReopenRound
+  /** 2-qayta topshirish tasdiqlanganda: ruxsat shu paytgacha amal qiladi */
+  retakeUntil: string | null
   /** Nazorat haqida (ro'yxatlarda ko'rsatish uchun) */
   content: {
     title: string
@@ -114,6 +147,8 @@ function mapRow(row: mysql.RowDataPacket): ReopenRequest {
     reviewedAt: row.reviewed_at ? fromMysqlDate(row.reviewed_at) : null,
     grantedCount: Number(row.granted_count ?? 0),
     createdAt: fromMysqlDate(row.created_at),
+    round: Number(row.retake_round) === 2 ? 2 : 1,
+    retakeUntil: row.retake_until ? fromMysqlDate(row.retake_until) : null,
     content: {
       title: String(row.title ?? ""),
       type: String(row.type ?? ""),
@@ -137,17 +172,21 @@ const SELECT = `
   JOIN lms_teacher_content tc ON tc.id = r.content_id
   LEFT JOIN lms_groups g ON g.id = tc.group_id`
 
-/** Muddati (muddat + 5 kun) o'tib ketgan javobsiz so'rovlarni "expired" qiladi.
-    Ro'yxat/tasdiqlashdan oldin chaqiriladi — alohida jadval-ishchi kerak emas. */
+/** Bosqichi yopilgan (1-bosqich: muddat + 5 kun, 2-bosqich: muddat + 30 kun)
+    javobsiz so'rovlarni "expired" qiladi. Ro'yxat/tasdiqlashdan oldin
+    chaqiriladi — alohida jadval-ishchi kerak emas. */
 export async function expireStaleReopenRequests(): Promise<void> {
   const [rows] = await pool.query<mysql.RowDataPacket[]>(
-    `SELECT r.id, tc.deadline FROM lms_reopen_requests r
+    `SELECT r.id, r.retake_round, tc.deadline FROM lms_reopen_requests r
      JOIN lms_teacher_content tc ON tc.id = r.content_id
      WHERE r.status = 'pending'`
   )
   const now = Date.now()
   const stale = rows
-    .filter((r) => !reopenWindow(r.deadline ? fromMysqlDate(r.deadline) : null, now).open)
+    .filter((r) => !roundStillOpen(
+      reopenWindow(r.deadline ? fromMysqlDate(r.deadline) : null, now),
+      Number(r.retake_round) === 2 ? 2 : 1,
+    ))
     .map((r) => Number(r.id))
   if (stale.length) {
     await pool.query("UPDATE lms_reopen_requests SET status = 'expired' WHERE status = 'pending' AND id IN (?)", [stale])
@@ -210,11 +249,12 @@ export async function createReopenRequest(input: {
   teacherName: string
   students: ReopenStudent[]
   reason: string
+  round: ReopenRound
 }): Promise<ReopenRequest> {
   const [result] = await pool.query<mysql.ResultSetHeader>(
-    `INSERT INTO lms_reopen_requests (content_id, teacher_user_id, teacher_name, students, reason)
-     VALUES (?, ?, ?, ?, ?)`,
-    [input.contentId, input.teacherUserId, input.teacherName, JSON.stringify(input.students), input.reason]
+    `INSERT INTO lms_reopen_requests (content_id, teacher_user_id, teacher_name, students, reason, retake_round)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    [input.contentId, input.teacherUserId, input.teacherName, JSON.stringify(input.students), input.reason, input.round]
   )
   const created = await getReopenRequest(result.insertId)
   if (!created) throw new Error("So'rov saqlanmadi")
@@ -225,14 +265,15 @@ export async function createReopenRequest(input: {
 export async function setReopenRequestStatus(
   id: number,
   status: Exclude<ReopenStatus, "pending">,
-  extra: { note?: string | null; reviewer?: string | null; grantedCount?: number } = {}
+  extra: { note?: string | null; reviewer?: string | null; grantedCount?: number; retakeUntil?: Date | null } = {}
 ): Promise<boolean> {
   const [result] = await pool.query<mysql.ResultSetHeader>(
     `UPDATE lms_reopen_requests
-     SET status = ?, admin_note = ?, reviewed_by_name = ?, granted_count = ?,
+     SET status = ?, admin_note = ?, reviewed_by_name = ?, granted_count = ?, retake_until = ?,
          reviewed_at = ${status === "cancelled" ? "NULL" : "CURRENT_TIMESTAMP"}
      WHERE id = ? AND status = 'pending'`,
-    [status, extra.note ?? null, extra.reviewer ?? null, extra.grantedCount ?? 0, id]
+    [status, extra.note ?? null, extra.reviewer ?? null, extra.grantedCount ?? 0,
+      extra.retakeUntil ? toMysqlDate(extra.retakeUntil) : null, id]
   )
   return result.affectedRows > 0
 }

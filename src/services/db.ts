@@ -873,6 +873,13 @@ export async function initDatabase() {
       CONSTRAINT fk_reopen_content FOREIGN KEY (content_id) REFERENCES lms_teacher_content(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
   `, "lms_reopen_requests")
+  // 2-qayta topshirish (2026-12-18): 5 kunlik oyna yopilgach muddatdan keyin
+  // 30 kungacha o'qituvchi yana so'raydi, admin tasdiqlab ruxsat muddatini
+  // o'zi qo'yadi. Har talabaga bir nazorat bo'yicha bir marta.
+  await ensureColumn("lms_reopen_requests", "retake_round", "TINYINT NOT NULL DEFAULT 1")
+  await ensureColumn("lms_reopen_requests", "retake_until", "DATETIME NULL DEFAULT NULL")
+  await ensureColumn("lms_exam_retake_grants", "retake_round", "TINYINT NOT NULL DEFAULT 1")
+  await ensureColumn("lms_exam_retake_grants", "expires_at", "DATETIME NULL DEFAULT NULL")
 
   // ── O'qituvchi tashakkurnomasi: 15 ta mavzuni to'liq to'ldirganda bir marta
   // beriladi (certificateStore.ts). Sana berilgan kunida qotadi — keyin mavzu

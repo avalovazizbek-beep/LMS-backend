@@ -135,10 +135,11 @@ import {
   getGradeForGroupDate,
   getGroupGradeHistory,
 } from "../services/gradeStore"
-import { getActiveRetakeGrant, getActiveGrantKeys, consumeRetakeGrant, grantRetakesForContent, revokeRetakeGrant } from "../services/retakeStore"
+import { getActiveRetakeGrant, getActiveGrantKeys, getMyActiveGrants, secondRetakeUsedIds, consumeRetakeGrant, grantRetakesForContent, revokeRetakeGrant } from "../services/retakeStore"
 import {
   reopenWindow,
   REOPEN_WINDOW_DAYS,
+  SECOND_RETAKE_DAYS,
   listReopenRequestsForContent,
   listReopenRequestsForTeacher,
   createReopenRequest,
@@ -351,12 +352,22 @@ function presentForStudent(item: TeacherContentRecord): TeacherContentRecord {
 /** Admin bergan faol qayta urinish ruxsati imtihon yozuvining o'ziga
     belgilanadi — topshirmagan talaba ham (masalan oraliqqa kelmagan)
     muddati o'tgan imtihonni "Boshlash" tugmasi bilan ocha olsin. */
-async function applyMyRetakeGrants(items: TeacherContentRecord[], sId: number): Promise<(TeacherContentRecord & { retakeGranted?: boolean })[]> {
+async function applyMyRetakeGrants(items: TeacherContentRecord[], sId: number): Promise<(TeacherContentRecord & { retakeGranted?: boolean; retakeRound?: number; retakeUntil?: string | null })[]> {
   const examIds = items.filter((i) => i.type === "exam" || (i.type === "assignment" && (i.controlType === "oraliq" || i.controlType === MUSTAQIL_CONTROL))).map((i) => i.id)
   if (!examIds.length) return items
-  const keys = await getActiveGrantKeys(examIds, sId)
-  if (!keys.size) return items
-  return items.map((i) => (keys.has(`${i.id}:${sId}`) ? { ...i, retakeGranted: true } : i))
+  const grants = await getMyActiveGrants(examIds, sId)
+  if (!grants.size) return items
+  // 2-qayta topshirish ruxsatining o'z muddati bor — talaba kartasida ko'rinadi
+  return items.map((i) => {
+    const g = grants.get(i.id)
+    return g ? { ...i, retakeGranted: true, retakeRound: g.round, retakeUntil: g.expiresAt } : i
+  })
+}
+
+/** Test muddat (yoki 2-qayta topshirish ruxsati) tugashidan oldin boshlangan
+    bo'lsa, topshirishda ruxsat shu vaqtgacha hisobga olinadi */
+function examGraceMs(content: TeacherContentRecord): number {
+  return ((content.durationMinutes && content.durationMinutes > 0 ? content.durationMinutes : 60) + 10) * 60_000
 }
 
 /* ── token-tekshiruvchi fayl endpointlari (authMiddleware'dan OLDIN) ──
@@ -2399,11 +2410,18 @@ router.put("/content/:id", async (req: AuthRequest, res: Response): Promise<void
     return
   }
   // Oraliq / mustaqil ish: muddatdan keyin 5 kun o'tgach qayta ochib bo'lmaydi —
-  // muddatni o'zgartirish ham (u nazoratni butun guruhga qayta ochib yuborardi)
+  // muddatni o'zgartirish ham (u nazoratni butun guruhga qayta ochib yuborardi).
+  // 30 kungacha faqat belgilangan talabalarga — «2-qayta topshirish» so'rovi orqali.
   if ((isOraliqItem(existing) || isMustaqilControlItem(existing)) && requestedDeadline && isValidDate(requestedDeadline) &&
       existing.deadline && Math.abs(new Date(requestedDeadline).getTime() - new Date(existing.deadline).getTime()) > 60_000 &&
       !reopenWindow(existing.deadline).open) {
-    res.status(403).json({ success: false, message: `Qayta ochish muddati tugagan: nazorat muddatidan keyin ${REOPEN_WINDOW_DAYS} kun o'tdi, muddatni o'zgartirib bo'lmaydi` })
+    const second = reopenWindow(existing.deadline).secondOpen
+    res.status(403).json({
+      success: false,
+      message: second
+        ? `Nazorat muddatidan keyin ${REOPEN_WINDOW_DAYS} kun o'tdi — muddatni o'zgartirib bo'lmaydi. Kelmagan talabalarni Imtihonlar ro'yxatidagi «2-qayta topshirish» tugmasi orqali oching (admin tasdiqlaydi)`
+        : `Qayta ochish muddati tugagan: nazorat muddatidan keyin ${REOPEN_WINDOW_DAYS} kun o'tdi, muddatni o'zgartirib bo'lmaydi`,
+    })
     return
   }
   const isTopicMarker = existing.type === "mavzu" && existing.kind === "topic"
@@ -2907,12 +2925,15 @@ async function ownReopenableContent(req: AuthRequest, res: Response): Promise<Te
 }
 
 /** Guruh ro'yxati + natijalar: kimni qayta ochish mumkin (o'tmagan, ruxsati
-    yo'q, kutilayotgan so'rovda yo'q) */
+    yo'q, kutilayotgan so'rovda yo'q; 2-qayta topshirishda — bu imkoniyatni
+    hali olmagan) */
 async function reopenStudentRows(content: TeacherContentRecord, pendingIds: Set<number>) {
-  const [roster, submissions, grants] = await Promise.all([
+  const round = reopenWindow(content.deadline).round
+  const [roster, submissions, grants, secondUsed] = await Promise.all([
     getJournalRoster(content.groupId, content.subjectName).catch(() => []),
     listSubmissions(content.id),
     getActiveGrantKeys([content.id]),
+    secondRetakeUsedIds(content.id),
   ])
   const people = new Map<number, string>()
   for (const s of roster) people.set(s.studentUserId, s.fullName)
@@ -2923,6 +2944,7 @@ async function reopenStudentRows(content: TeacherContentRecord, pendingIds: Set<
     const passed = sub ? isExamPassed(sub.grade, content.maxScore) : false
     const retakeGranted = grants.has(`${content.id}:${userId}`)
     const pending = pendingIds.has(userId)
+    const secondRetakeUsed = secondUsed.has(userId)
     return {
       userId,
       fullName,
@@ -2932,7 +2954,8 @@ async function reopenStudentRows(content: TeacherContentRecord, pendingIds: Set<
       passed,
       retakeGranted,
       pending,
-      eligible: !passed && !retakeGranted && !pending,
+      secondRetakeUsed,
+      eligible: round !== null && !passed && !retakeGranted && !pending && !(round === 2 && secondRetakeUsed),
     }
   }))
 }
@@ -2953,16 +2976,22 @@ router.get("/content/:id/reopen", async (req: AuthRequest, res: Response): Promi
   const requests = await listReopenRequestsForContent(content.id)
   const pendingIds = new Set(requests.filter((r) => r.status === "pending").flatMap((r) => r.students.map((s) => s.userId)))
   const students = await reopenStudentRows(content, pendingIds)
-  res.json({ success: true, data: { window: reopenWindow(content.deadline), windowDays: REOPEN_WINDOW_DAYS, students, requests } })
+  res.json({
+    success: true,
+    data: { window: reopenWindow(content.deadline), windowDays: REOPEN_WINDOW_DAYS, secondDays: SECOND_RETAKE_DAYS, students, requests },
+  })
 })
 
-/* ── POST /content/:id/reopen-requests — adminga so'rov ─────────────── */
+/* ── POST /content/:id/reopen-requests — adminga so'rov. Muddatdan keyin
+   5 kun ichida — oddiy qayta ochish, 30 kungacha — 2-qayta topshirish
+   (bosqich server tomonda vaqtga qarab aniqlanadi) ─────────────────── */
 router.post("/content/:id/reopen-requests", async (req: AuthRequest, res: Response): Promise<void> => {
   const content = await ownReopenableContent(req, res)
   if (!content) return
   const window = reopenWindow(content.deadline)
-  if (!window.open) {
-    res.status(403).json({ success: false, message: `Qayta ochish muddati tugagan: nazorat muddatidan keyin ${REOPEN_WINDOW_DAYS} kun o'tdi` })
+  const round = window.round
+  if (round === null) {
+    res.status(403).json({ success: false, message: `Qayta topshirish muddati tugagan: nazorat muddatidan keyin ${SECOND_RETAKE_DAYS} kun o'tdi` })
     return
   }
   const body = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {}
@@ -2990,7 +3019,12 @@ router.post("/content/:id/reopen-requests", async (req: AuthRequest, res: Respon
     .filter((r): r is NonNullable<typeof r> => !!r && r.eligible)
     .map((r) => ({ userId: r.userId, fullName: r.fullName }))
   if (!students.length) {
-    res.status(400).json({ success: false, message: "Tanlanganlar orasida qayta ochiladigan talaba yo'q (o'tgan yoki ruxsati bor)" })
+    res.status(400).json({
+      success: false,
+      message: round === 2
+        ? "Tanlanganlar orasida ochiladigan talaba yo'q (o'tgan, ruxsati bor yoki 2-qayta topshirish imkoniyatini olgan)"
+        : "Tanlanganlar orasida qayta ochiladigan talaba yo'q (o'tgan yoki ruxsati bor)",
+    })
     return
   }
 
@@ -3000,6 +3034,7 @@ router.post("/content/:id/reopen-requests", async (req: AuthRequest, res: Respon
     teacherName: fullNameOf(req.user),
     students,
     reason,
+    round,
   })
 
   // Qayta urinish bo'limiga ruxsati bor adminlarga — bitta yig'ma xabar
@@ -3016,7 +3051,11 @@ router.post("/content/:id/reopen-requests", async (req: AuthRequest, res: Respon
     }
   }).catch(() => { /* best-effort */ })
 
-  res.json({ success: true, message: `So'rov adminga yuborildi (${students.length} ta talaba)`, data: created })
+  res.json({
+    success: true,
+    message: `${round === 2 ? "2-qayta topshirish so'rovi" : "So'rov"} adminga yuborildi (${students.length} ta talaba)`,
+    data: created,
+  })
 })
 
 /* ── DELETE /reopen-requests/:id — javobsiz so'rovni bekor qilish ───── */
@@ -3496,8 +3535,9 @@ router.post("/content/:id/exam-submit", async (req: AuthRequest, res: Response):
   const topicReopened = await isTopicReopened(content.topicKey)
   const sId = studentUserId(req.user)
   // Admin/o'qituvchi bergan qayta urinish ruxsati (retake grant) — muddat va
-  // urinishlar chegarasidan qat'i nazar bitta qo'shimcha topshirish
-  const activeGrant = await getActiveRetakeGrant(content.id, sId)
+  // urinishlar chegarasidan qat'i nazar bitta qo'shimcha topshirish.
+  // 2-qayta topshirish ruxsati muddatli: test ichida tugasa ham javoblar qabul qilinadi
+  const activeGrant = await getActiveRetakeGrant(content.id, sId, examGraceMs(content))
   if (status === "locked" || (status === "closed" && !topicReopened && !activeGrant)) {
     res.status(403).json({ success: false, message: "Imtihon hozircha ochiq emas yoki muddati tugagan" })
     return
@@ -3691,7 +3731,7 @@ router.post("/content/:id/adaptive/answer", async (req: AuthRequest, res: Respon
   }
   const sId = studentUserId(req.user)
   const status = contentStatus(new Date(), content.availableFrom, content.deadline)
-  const activeGrant = await getActiveRetakeGrant(content.id, sId)
+  const activeGrant = await getActiveRetakeGrant(content.id, sId, examGraceMs(content))
   if (status === "locked" || (status === "closed" && !activeGrant && !(await isTopicReopened(content.topicKey)))) {
     res.status(403).json({ success: false, message: "Imtihon hozircha ochiq emas" })
     return

@@ -1285,15 +1285,20 @@ export async function setSubmissionRosterNumber(submissionId: number, rosterNumb
   await pool.query("UPDATE lms_submissions SET roster_number = ? WHERE id = ?", [rosterNumber, submissionId])
 }
 
+/* Faol qayta urinish ruxsati: 'active' va muddati (2-qayta topshirishda
+   bo'ladi) o'tmagan. Vaqt Node'dan — retakeStore.activeGrantSql bilan bir xil. */
+const ACTIVE_GRANT_JOIN = `LEFT JOIN lms_exam_retake_grants g
+       ON g.content_id = s.content_id AND g.student_user_id = s.student_user_id AND g.status = 'active'
+      AND (g.expires_at IS NULL OR g.expires_at > ?)`
+
 export async function listSubmissions(contentId: number): Promise<SubmissionRecord[]> {
   const [rows] = await pool.query<mysql.RowDataPacket[]>(
     `SELECT s.*, g.id AS active_grant_id, g.granted_at AS active_grant_at
      FROM lms_submissions s
-     LEFT JOIN lms_exam_retake_grants g
-       ON g.content_id = s.content_id AND g.student_user_id = s.student_user_id AND g.status = 'active'
+     ${ACTIVE_GRANT_JOIN}
      WHERE s.content_id = ?
      ORDER BY s.submitted_at DESC`,
-    [contentId]
+    [toMysqlDate(new Date()), contentId]
   )
   return rows.map(mapSubmissionRow)
 }
@@ -1302,10 +1307,9 @@ export async function getSubmissionForStudent(contentId: number, studentUserId: 
   const [rows] = await pool.query<mysql.RowDataPacket[]>(
     `SELECT s.*, g.id AS active_grant_id, g.granted_at AS active_grant_at
      FROM lms_submissions s
-     LEFT JOIN lms_exam_retake_grants g
-       ON g.content_id = s.content_id AND g.student_user_id = s.student_user_id AND g.status = 'active'
+     ${ACTIVE_GRANT_JOIN}
      WHERE s.content_id = ? AND s.student_user_id = ?`,
-    [contentId, studentUserId]
+    [toMysqlDate(new Date()), contentId, studentUserId]
   )
   return rows.length ? mapSubmissionRow(rows[0]) : null
 }
@@ -1317,10 +1321,9 @@ export async function listStudentSubmissions(studentUserId: number, contentIds: 
   const [rows] = await pool.query<mysql.RowDataPacket[]>(
     `SELECT s.*, g.id AS active_grant_id, g.granted_at AS active_grant_at
      FROM lms_submissions s
-     LEFT JOIN lms_exam_retake_grants g
-       ON g.content_id = s.content_id AND g.student_user_id = s.student_user_id AND g.status = 'active'
+     ${ACTIVE_GRANT_JOIN}
      WHERE s.student_user_id = ? AND s.content_id IN (?)`,
-    [studentUserId, contentIds]
+    [toMysqlDate(new Date()), studentUserId, contentIds]
   )
   return rows.map(mapSubmissionRow)
 }

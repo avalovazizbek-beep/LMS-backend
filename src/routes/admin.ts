@@ -8,10 +8,13 @@ import { authMiddleware, AuthRequest } from "../middleware/auth"
 import { pool } from "../services/db"
 import { listTeacherContent, getTeacherContent, updateTeacherContent, listSubmissions, privateStorageRoot, storedFilePath, teacherUserId, studentUserId, safeMimeType, findTopicMarker, setTopicReopen, getTeacherGroupIds, effectiveTopicDeadline, setTopicDeadline, findTopicMarkers, isControlExam } from "../services/teachingStore"
 import { listQuestions, isExamPassed, getExamViolationsSummary } from "../services/examStore"
-import { grantRetakesForContent, revokeRetakeGrant, getActiveGrantKeys } from "../services/retakeStore"
+import { grantRetakesForContent, revokeRetakeGrant, getActiveGrantKeys, activeGrantSql } from "../services/retakeStore"
 import {
   reopenWindow,
+  roundStillOpen,
   REOPEN_WINDOW_DAYS,
+  SECOND_RETAKE_DAYS,
+  SECOND_RETAKE_MAX_OPEN_DAYS,
   REOPEN_STATUSES,
   type ReopenStatus,
   listReopenRequests,
@@ -2732,6 +2735,8 @@ router.get("/exams", adminOnly, async (req: AuthRequest, res: Response): Promise
   // sanalilari (masalan, boshqa guruhlarga tarqatilgan nusxalar) adminda
   // umuman chiqmay qolardi. O'qituvchi ismi alohida so'rovda: hemis_users'da
   // bitta teacher_user_id ikki qatorda bo'lsa, JOIN nazoratni ikki marta chiqarardi.
+  // Faol ruxsat — muddati o'tmagani (2-qayta topshirish ruxsati muddatli)
+  const activeGrant = activeGrantSql("rg")
   const [rows] = await pool.query<RowDataPacket[]>(`
     SELECT tc.id, tc.type, tc.title, tc.subject_name, tc.group_id, g.name AS group_name, tc.control_type, tc.kind,
            tc.teacher_user_id, tc.max_score, tc.grade_points, tc.grade_part, tc.available_from, tc.deadline, tc.is_active,
@@ -2744,12 +2749,12 @@ router.get("/exams", adminOnly, async (req: AuthRequest, res: Response): Promise
                WHERE ed.hemis_id = tc.teacher_user_id LIMIT 1),
              CONCAT('O\\'qituvchi #', tc.teacher_user_id)) AS teacher_name,
            (SELECT COUNT(*) FROM lms_submissions s WHERE s.content_id = tc.id) AS submission_count,
-           (SELECT COUNT(*) FROM lms_exam_retake_grants rg WHERE rg.content_id = tc.id AND rg.status = 'active') AS grant_count
+           (SELECT COUNT(*) FROM lms_exam_retake_grants rg WHERE rg.content_id = tc.id AND ${activeGrant.sql}) AS grant_count
     FROM lms_teacher_content tc
     LEFT JOIN lms_groups g ON g.id = tc.group_id
     WHERE ${where.join(" AND ")}
     ORDER BY tc.available_from DESC, tc.id DESC
-  `, params)
+  `, [...activeGrant.params, ...params])
   const pendingByContent = withTasks ? await pendingReopenCounts(rows.map(r => Number(r.id))) : new Map<number, number>()
 
   res.json({ success: true, data: rows.map(r => ({
@@ -2895,7 +2900,7 @@ router.get("/reopen-requests", requirePermission("retake", "view"), async (req: 
   const raw = typeof req.query.status === "string" ? req.query.status : "pending"
   const status: ReopenStatus | "all" = raw === "all" ? "all" : REOPEN_STATUSES.find((s) => s === raw) ?? "pending"
   const [data, pendingCount] = await Promise.all([listReopenRequests(status), countPendingReopenRequests()])
-  res.json({ success: true, data, pendingCount, windowDays: REOPEN_WINDOW_DAYS })
+  res.json({ success: true, data, pendingCount, windowDays: REOPEN_WINDOW_DAYS, secondDays: SECOND_RETAKE_DAYS, secondMaxOpenDays: SECOND_RETAKE_MAX_OPEN_DAYS })
 })
 
 /* ── PATCH /api/admin/reopen-requests/:id — tasdiqlash / rad etish.
@@ -2904,7 +2909,7 @@ router.get("/reopen-requests", requirePermission("retake", "view"), async (req: 
    bo'lsa tasdiqlab bo'lmaydi — so'rov "muddati o'tdi" bo'ladi. ── */
 router.patch("/reopen-requests/:id", requirePermission("retake", "create"), async (req: AuthRequest, res: Response): Promise<void> => {
   const id = Number(req.params.id)
-  const body = (req.body ?? {}) as { action?: string; note?: string }
+  const body = (req.body ?? {}) as { action?: string; note?: string; retakeUntil?: string }
   const action = body.action === "approve" || body.action === "reject" ? body.action : null
   if (!Number.isFinite(id) || !action) {
     res.status(400).json({ success: false, message: "action approve yoki reject bo'lishi kerak" })
@@ -2925,43 +2930,67 @@ router.patch("/reopen-requests/:id", requirePermission("retake", "create"), asyn
   }
 
   let granted = 0
+  const second = request.round === 2
+  let retakeUntil: Date | null = null
   if (action === "approve") {
-    if (!reopenWindow(content.deadline).open) {
+    if (!roundStillOpen(reopenWindow(content.deadline), request.round)) {
       await setReopenRequestStatus(id, "expired")
-      res.status(409).json({ success: false, message: `Qayta ochish muddati tugagan: nazorat muddatidan keyin ${REOPEN_WINDOW_DAYS} kun o'tdi` })
+      res.status(409).json({
+        success: false,
+        message: second
+          ? `2-qayta topshirish muddati tugagan: nazorat muddatidan keyin ${SECOND_RETAKE_DAYS} kun o'tdi`
+          : `Qayta ochish muddati tugagan: nazorat muddatidan keyin ${REOPEN_WINDOW_DAYS} kun o'tdi`,
+      })
       return
     }
+    // 2-qayta topshirish: ruxsat qachongacha amal qilishini admin o'zi qo'yadi
+    if (second) {
+      const until = typeof body.retakeUntil === "string" ? new Date(body.retakeUntil) : null
+      const nowMs = Date.now()
+      if (!until || !Number.isFinite(until.getTime()) || until.getTime() <= nowMs + 5 * 60_000) {
+        res.status(400).json({ success: false, message: "2-qayta topshirish uchun ruxsat muddatini (kelajakdagi sana va vaqt) belgilang" })
+        return
+      }
+      if (until.getTime() > nowMs + SECOND_RETAKE_MAX_OPEN_DAYS * 24 * 60 * 60_000) {
+        res.status(400).json({ success: false, message: `Ruxsat muddati tasdiqlangandan keyin ko'pi bilan ${SECOND_RETAKE_MAX_OPEN_DAYS} kun bo'lishi mumkin` })
+        return
+      }
+      retakeUntil = until
+    }
     // Avval holat (bir vaqtda ikki admin bossa ham bir marta), keyin ruxsatlar
-    if (!(await setReopenRequestStatus(id, "approved", { note, reviewer }))) {
+    if (!(await setReopenRequestStatus(id, "approved", { note, reviewer, retakeUntil }))) {
       res.status(409).json({ success: false, message: "So'rov allaqachon ko'rib chiqilgan" })
       return
     }
-    granted = await grantRetakesForContent(content, request.students.map((s) => s.userId), reviewer, request.reason)
+    granted = await grantRetakesForContent(content, request.students.map((s) => s.userId), reviewer, request.reason,
+      second ? { round: 2, expiresAt: retakeUntil } : {})
     await pool.query("UPDATE lms_reopen_requests SET granted_count = ? WHERE id = ?", [granted, id])
   } else if (!(await setReopenRequestStatus(id, "rejected", { note, reviewer }))) {
     res.status(409).json({ success: false, message: "So'rov allaqachon ko'rib chiqilgan" })
     return
   }
   void logAudit(req, action === "approve" ? "reopen.approve" : "reopen.reject", "retake", String(content.id), {
-    requestId: id, studentIds: request.students.map((s) => s.userId), note, granted,
+    requestId: id, round: request.round, studentIds: request.students.map((s) => s.userId), note, granted,
+    retakeUntil: retakeUntil ? retakeUntil.toISOString() : null,
   })
 
   const approved = action === "approve"
   const params = { title: content.title, group: request.content.groupName, n: approved ? granted : request.students.length }
+  const label = second ? "2-qayta topshirish so'rovi" : "Qayta ochish so'rovi"
   notifySafe({
     role: "employee",
     userId: request.teacherUserId,
     type: "system",
-    title: approved ? "Qayta ochish so'rovi tasdiqlandi" : "Qayta ochish so'rovi rad etildi",
+    title: approved ? `${label} tasdiqlandi` : `${label} rad etildi`,
     body: `${params.title} · ${params.group}${approved ? ` — ${granted} ta talabaga ochildi` : ""}${note ? ` — ${note}` : ""}`,
     link: "/oqituvchi-kabineti/oraliq-nazorat",
-    i18nKey: approved ? "reopenApproved" : "reopenRejected",
+    i18nKey: second ? (approved ? "reopen2Approved" : "reopen2Rejected") : (approved ? "reopenApproved" : "reopenRejected"),
     i18nParams: params,
   })
 
   res.json({
     success: true,
-    message: approved ? `Tasdiqlandi — ${granted} ta talabaga qayta ochildi` : "Rad etildi",
+    message: approved ? `Tasdiqlandi — ${granted} ta talabaga ${second ? "2-qayta topshirish ochildi" : "qayta ochildi"}` : "Rad etildi",
     data: { granted },
   })
 })
