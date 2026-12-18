@@ -25,6 +25,7 @@ import faceRoutes from "./routes/face"
 import adminRoutes from "./routes/admin"
 import announcementsRoutes from "./routes/announcements"
 import siteRoutes from "./routes/site"
+import guideRoutes from "./routes/guide"
 import surveysRoutes from "./routes/surveys"
 import reeduRoutes from "./routes/reedu"
 import plagiarismRoutes from "./routes/plagiarism"
@@ -134,6 +135,7 @@ app.use("/api/face", faceRoutes)
 app.use("/api/admin", adminRoutes)
 app.use("/api/announcements", announcementsRoutes)
 app.use("/api/site", siteRoutes)
+app.use("/api/guide", guideRoutes)
 app.use("/api/surveys", surveysRoutes)
 app.use("/api/reedu", reeduRoutes)
 app.use("/api/plagiarism", plagiarismRoutes)
