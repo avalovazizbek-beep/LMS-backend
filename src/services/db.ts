@@ -1556,7 +1556,8 @@ export async function initDatabase() {
       ('certificate_topic_goal', '15'),
       ('certificate_parts', 'media,presentation,guide,check'),
       ('winter_enabled', '1'),
-      ('winter_speed', '5')
+      ('winter_speed', '5'),
+      ('alphabet_new_latin', '0')
   `)
 
   // Oraliq nazoratning jurnaldagi o'rni (ON1/ON2) 2026-10-20 dan `kind`da

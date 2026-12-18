@@ -43,7 +43,7 @@ import {
   type AnnouncementFile,
   type AnnouncementOptions,
 } from "../services/announcementStore"
-import { WINTER_KEYS, isWinterKey, normalizeWinterValue, resetSiteEffectsCache } from "../services/siteEffects"
+import { WINTER_KEYS, ALPHABET_KEY, isWinterKey, isSiteEffectKey, normalizeWinterValue, resetSiteEffectsCache } from "../services/siteEffects"
 import { fetchMasofaviyGroupsWithStudentCounts } from "./hemis"
 import { notifySafe } from "../services/notificationStore"
 import { getHemisSyncStatus, getHemisSyncLog } from "../services/db"
@@ -1321,6 +1321,7 @@ router.put("/settings", requirePermission("settings", "edit"), async (req: AuthR
     "certificate_auto", "certificate_topic_goal", "certificate_parts",
     "platform_attendance_minutes", "platform_meeting_percent",
     ...WINTER_KEYS,
+    ALPHABET_KEY,
     TELEGRAM_CHAT_KEY,
   ])
   const applied: Record<string, string> = {}
@@ -1344,7 +1345,7 @@ router.put("/settings", requirePermission("settings", "edit"), async (req: AuthR
   for (const [key, val] of Object.entries(updates)) {
     if (!allowed.has(key)) continue
     let value = String(val ?? "").trim()
-    if (key === "certificate_auto" || key === "face_practice_required" || key === "face_terminate") value = value === "0" || value === "false" ? "0" : "1"
+    if (key === "certificate_auto" || key === "face_practice_required" || key === "face_terminate" || key === ALPHABET_KEY) value = value === "0" || value === "false" ? "0" : "1"
     if (key === "platform_attendance_minutes" || key === "platform_meeting_percent") {
       const n = Number(value)
       const max = key === "platform_meeting_percent" ? 100 : 600
@@ -1391,7 +1392,7 @@ router.put("/settings", requirePermission("settings", "edit"), async (req: AuthR
     )
     applied[key] = value
   }
-  if (Object.keys(applied).some(isWinterKey)) resetSiteEffectsCache()
+  if (Object.keys(applied).some(isSiteEffectKey)) resetSiteEffectsCache()
   void logAudit(req, "settings.update", "settings", null, applied)
   // Talab yumshatilgan bo'lsa — shartga yetgan o'qituvchilar darhol oladi
   if (Object.keys(applied).some((k) => k.startsWith("certificate_"))) {

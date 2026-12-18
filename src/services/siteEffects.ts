@@ -9,8 +9,21 @@ export const WINTER_KEYS = ["winter_enabled", "winter_speed"] as const
 export type WinterKey = (typeof WINTER_KEYS)[number]
 export const WINTER_SPEED_DEFAULT = 5
 
+/* Yangi o'zbek alifbosi (O‘→Ö, G‘→Ğ, Sh→Ş, Ch→Ç): yoqilsa sayt o'zbek
+   (lotin) tilida yangi alifboda ko'rinadi, yozilgan so'zlar ham almashadi
+   (frontend: lib/newAlphabet.ts, components/NewAlphabetLayer.tsx). */
+export const ALPHABET_KEY = "alphabet_new_latin"
+
+/** Ochiq javobga (kirish sahifasida ham) kiradigan sozlama kalitlari */
+export const SITE_EFFECT_KEYS: readonly string[] = [...WINTER_KEYS, ALPHABET_KEY]
+
+export function isSiteEffectKey(key: string): boolean {
+  return SITE_EFFECT_KEYS.includes(key)
+}
+
 export interface SiteEffects {
   winter: { enabled: boolean; /** 1 (juda sekin) — 10 (juda tez) */ speed: number }
+  alphabet: { newLatin: boolean }
 }
 
 export function isWinterKey(key: string): key is WinterKey {
@@ -34,7 +47,7 @@ export function resetSiteEffectsCache(): void {
 export async function getSiteEffects(): Promise<SiteEffects> {
   if (cached && Date.now() - cached.at < CACHE_MS) return cached.data
   const [rows] = await pool.query<RowDataPacket[]>(
-    "SELECT key_name, value FROM lms_settings WHERE key_name IN ('winter_enabled', 'winter_speed')"
+    "SELECT key_name, value FROM lms_settings WHERE key_name IN (?)", [SITE_EFFECT_KEYS]
   )
   const map = new Map(rows.map((r) => [String(r.key_name), String(r.value)]))
   const data: SiteEffects = {
@@ -42,6 +55,7 @@ export async function getSiteEffects(): Promise<SiteEffects> {
       enabled: map.get("winter_enabled") === "1",
       speed: Number(normalizeWinterValue("winter_speed", map.get("winter_speed") ?? "") ?? WINTER_SPEED_DEFAULT),
     },
+    alphabet: { newLatin: map.get(ALPHABET_KEY) === "1" },
   }
   cached = { at: Date.now(), data }
   return data
