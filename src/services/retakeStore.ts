@@ -104,7 +104,7 @@ export async function secondRetakeUsedIds(contentId: number): Promise<Set<number
 export interface GrantOptions {
   /** 2 — 2-qayta topshirish */
   round?: number
-  /** Ruxsat shu paytgacha amal qiladi (2-qayta topshirishda majburiy) */
+  /** Ruxsat shu paytgacha amal qiladi (2-qayta topshirishda va admin o'zi ochganda majburiy) */
   expiresAt?: Date | null
 }
 
@@ -166,14 +166,14 @@ export async function grantRetakesForContent(
     await grantRetake(content.id, studentId, grantedBy, reason, opts)
     granted++
     if (!already) {
-      const until = second && opts.expiresAt ? shortDate(opts.expiresAt) : null
+      const until = opts.expiresAt ? shortDate(opts.expiresAt) : null
       notifySafe({
         role: "student",
         userId: studentId,
         type: "teacher",
-        title: until ? "2-qayta topshirish ruxsati berildi" : "Qayta urinish ruxsati berildi",
+        title: until ? (second ? "2-qayta topshirish ruxsati berildi" : "Qayta topshirish ochildi") : "Qayta urinish ruxsati berildi",
         body: until ? `${content.title}: ${until} gacha topshiring` : `${content.title}: sizga yana bir urinish berildi`,
-        i18nKey: until ? "retakeGranted2" : "retakeGranted",
+        i18nKey: until ? (second ? "retakeGranted2" : "retakeGrantedUntil") : "retakeGranted",
         i18nParams: until ? { title: content.title, date: until } : { title: content.title },
       })
     }

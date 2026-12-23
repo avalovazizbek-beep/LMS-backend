@@ -8,7 +8,8 @@ import { pool, fromMysqlDate, toMysqlDate } from "./db"
  *  - Nazorat muddati tugagach 5 kun ichida qayta ochish mumkin. O'qituvchi
  *    talabalarni belgilab so'rov yuboradi, admin tasdiqlaydi — shundagina
  *    o'sha talabalarga bir martalik ruxsat (lms_exam_retake_grants) yoziladi.
- *    Admin o'zi to'g'ridan-to'g'ri ochmaydi.
+ *    Muddati tugagan nazoratni admin so'rovsiz, o'zi ham ochadi (2026-12-23):
+ *    POST /admin/content/:id/retake-grants, ruxsat muddati bilan.
  *  - 5 kundan keyin oddiy qayta ochish yopiladi, javobsiz qolgan so'rovlar
  *    "muddati o'tdi" bo'ladi — keyin faqat 2-qayta topshirish.
  *  - 10 kundan keyin nazorat o'qituvchi sahifasida avtomatik "Arxiv"ga o'tadi

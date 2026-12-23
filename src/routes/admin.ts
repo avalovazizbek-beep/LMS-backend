@@ -2709,6 +2709,20 @@ function isScoredControl(c: { type: string | null; controlType: string | null })
   return (c.type === "exam" || c.type === "assignment") && (c.controlType === "oraliq" || c.controlType === MUSTAQIL_CONTROL)
 }
 
+/** Ruxsat qachongacha amal qilishi (admin tanlaydi): kelajakda va ko'pi bilan
+    SECOND_RETAKE_MAX_OPEN_DAYS kun. Noto'g'ri bo'lsa — xato matni. */
+function parseRetakeUntil(raw: unknown): Date | string {
+  const until = typeof raw === "string" ? new Date(raw) : null
+  const nowMs = Date.now()
+  if (!until || !Number.isFinite(until.getTime()) || until.getTime() <= nowMs + 5 * 60_000) {
+    return "Qayta topshirish uchun ruxsat muddatini (kelajakdagi sana va vaqt) belgilang"
+  }
+  if (until.getTime() > nowMs + SECOND_RETAKE_MAX_OPEN_DAYS * 24 * 60 * 60_000) {
+    return `Ruxsat muddati bugundan boshlab ko'pi bilan ${SECOND_RETAKE_MAX_OPEN_DAYS} kun bo'lishi mumkin`
+  }
+  return until
+}
+
 /* ── GET /api/admin/exams — barcha o'qituvchilarning imtihonlari (oddiy/oraliq/yakuniy) ── */
 router.get("/exams", adminOnly, async (req: AuthRequest, res: Response): Promise<void> => {
   const groupId = req.query.groupId ? Number(req.query.groupId) : null
@@ -2844,8 +2858,11 @@ router.get("/oraliq/:id/students", requirePermission("retake", "view"), async (r
         availableFrom: exam.availableFrom, deadline: exam.deadline, status: exam.status,
         questionCount: exam.questionCount, isActive: exam.isActive,
       },
-      // Oraliq / mustaqil ish: faqat o'qituvchi so'rovi orqali qayta ochiladi
+      // Oraliq / mustaqil ish: o'qituvchi so'rovi orqali ochiladi (mobil ilova shunga qaraydi)
       reopenByRequest: isScoredControl(exam),
+      // Muddati tugagan bo'lsa admin o'zi ham ocha oladi — ruxsat muddati bilan (2026-12-23)
+      directReopen: isScoredControl(exam) && exam.status === "closed",
+      reopenMaxOpenDays: SECOND_RETAKE_MAX_OPEN_DAYS,
       reopenWindow: reopenWindow(exam.deadline),
       requests,
       students,
@@ -2867,19 +2884,52 @@ router.post("/content/:id/retake-grants", requirePermission("retake", "create"),
   const id = Number(req.params.id)
   const content = Number.isFinite(id) ? await getTeacherContent(id) : null
   if (!content || !(content.type === "exam" || isScoredControl(content))) { res.status(404).json({ success: false, message: "Imtihon topilmadi" }); return }
-  // Oraliq va mustaqil ishni admin o'zi ochmaydi — o'qituvchi so'rovini tasdiqlaydi
-  if (isScoredControl(content)) {
-    res.status(403).json({ success: false, message: "Oraliq nazorat va mustaqil ish faqat o'qituvchi so'rovi orqali qayta ochiladi — «Qayta ochish so'rovlari»da tasdiqlang" })
-    return
-  }
-
-  const body = req.body as { studentUserIds?: unknown; reason?: string }
-  const ids = Array.isArray(body.studentUserIds) ? body.studentUserIds.map(Number).filter(Number.isFinite) : []
+  const body = (req.body ?? {}) as { studentUserIds?: unknown; reason?: string; retakeUntil?: unknown }
+  let ids = Array.isArray(body.studentUserIds) ? body.studentUserIds.map(Number).filter(Number.isFinite) : []
   if (!ids.length) { res.status(400).json({ success: false, message: "studentUserIds majburiy" }); return }
 
+  // Oraliq / mustaqil ish: muddati tugagach admin so'rovsiz ham ochadi
+  // (2026-12-23 — sayt ishlamagan kunlar uchun). Ruxsat muddati majburiy;
+  // 1-bosqich bo'lib yoziladi — o'qituvchi so'raydigan 2-qayta topshirish
+  // imkoniyati sarflanmaydi.
+  const scored = isScoredControl(content)
+  let expiresAt: Date | null = null
+  if (scored) {
+    if (content.status !== "closed") {
+      res.status(409).json({ success: false, message: "Nazorat muddati hali tugamagan — qayta ochish shart emas" })
+      return
+    }
+    const until = parseRetakeUntil(body.retakeUntil)
+    if (typeof until === "string") { res.status(400).json({ success: false, message: until }); return }
+    expiresAt = until
+    // O'qituvchi so'rovida turganlar so'rovni tasdiqlash orqali ochiladi (ikki marta ochilmasin)
+    const pending = new Set((await listReopenRequestsForContent(content.id))
+      .filter((r) => r.status === "pending").flatMap((r) => r.students.map((s) => s.userId)))
+    ids = ids.filter((sid) => !pending.has(sid))
+    if (!ids.length) {
+      res.status(409).json({ success: false, message: "Bu talabalar o'qituvchi so'rovida turibdi — «Qayta ochish so'rovlari»da tasdiqlang" })
+      return
+    }
+  }
+
   const grantedBy = textVal(String(req.user?.fullName ?? ""), String(req.user?.username ?? ""))
-  const granted = await grantRetakesForContent(content, ids, grantedBy || null, body.reason)
-  void logAudit(req, "retake.grant", "retake", String(id), { studentIds: ids, reason: body.reason ?? null, granted })
+  const granted = await grantRetakesForContent(content, ids, grantedBy || null, body.reason, { expiresAt })
+  void logAudit(req, "retake.grant", "retake", String(id), {
+    studentIds: ids, reason: body.reason ?? null, granted, retakeUntil: expiresAt ? expiresAt.toISOString() : null,
+  })
+  // O'qituvchi ham bilsin: ishlar kela boshlaydi, baholash kerak
+  if (scored && granted > 0) {
+    notifySafe({
+      role: "employee",
+      userId: content.teacherUserId,
+      type: "system",
+      title: "Admin nazoratni qayta ochdi",
+      body: `${content.title} · ${content.subjectName} — ${granted} ta talabaga ochildi`,
+      link: "/oqituvchi-kabineti/oraliq-nazorat",
+      i18nKey: "adminReopened",
+      i18nParams: { title: content.title, subject: content.subjectName, n: granted },
+    })
+  }
   res.json({ success: true, message: `${granted} ta talabaga qayta urinish ruxsati berildi` })
 })
 
@@ -2945,16 +2995,8 @@ router.patch("/reopen-requests/:id", requirePermission("retake", "create"), asyn
     }
     // 2-qayta topshirish: ruxsat qachongacha amal qilishini admin o'zi qo'yadi
     if (second) {
-      const until = typeof body.retakeUntil === "string" ? new Date(body.retakeUntil) : null
-      const nowMs = Date.now()
-      if (!until || !Number.isFinite(until.getTime()) || until.getTime() <= nowMs + 5 * 60_000) {
-        res.status(400).json({ success: false, message: "2-qayta topshirish uchun ruxsat muddatini (kelajakdagi sana va vaqt) belgilang" })
-        return
-      }
-      if (until.getTime() > nowMs + SECOND_RETAKE_MAX_OPEN_DAYS * 24 * 60 * 60_000) {
-        res.status(400).json({ success: false, message: `Ruxsat muddati tasdiqlangandan keyin ko'pi bilan ${SECOND_RETAKE_MAX_OPEN_DAYS} kun bo'lishi mumkin` })
-        return
-      }
+      const until = parseRetakeUntil(body.retakeUntil)
+      if (typeof until === "string") { res.status(400).json({ success: false, message: until }); return }
       retakeUntil = until
     }
     // Avval holat (bir vaqtda ikki admin bossa ham bir marta), keyin ruxsatlar
