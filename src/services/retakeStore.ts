@@ -72,6 +72,16 @@ export async function getActiveGrantKeys(contentIds: number[], studentUserId?: n
   return new Set(rows.map((r) => `${Number(r.content_id)}:${Number(r.student_user_id)}`))
 }
 
+/** Nazoratdagi faol ruxsatlar: talaba id → qachongacha (null — muddatsiz) */
+export async function getActiveGrantExpiries(contentId: number): Promise<Map<number, string | null>> {
+  const active = activeGrantSql("g")
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    `SELECT g.student_user_id, g.expires_at FROM lms_exam_retake_grants g WHERE ${active.sql} AND g.content_id = ? ORDER BY g.id ASC`,
+    [...active.params, contentId]
+  )
+  return new Map(rows.map((r) => [Number(r.student_user_id), r.expires_at ? fromMysqlDate(r.expires_at) : null]))
+}
+
 /** Talabaning faol ruxsatlari: nazorat id → bosqich va tugash vaqti
     (talaba kartasida "2-qayta topshirish · … gacha" ko'rsatish uchun) */
 export async function getMyActiveGrants(contentIds: number[], studentUserId: number): Promise<Map<number, { round: number; expiresAt: string | null }>> {

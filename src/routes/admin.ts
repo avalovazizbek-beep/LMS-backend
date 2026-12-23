@@ -8,7 +8,7 @@ import { authMiddleware, AuthRequest } from "../middleware/auth"
 import { pool } from "../services/db"
 import { listTeacherContent, getTeacherContent, updateTeacherContent, listSubmissions, privateStorageRoot, storedFilePath, teacherUserId, studentUserId, safeMimeType, findTopicMarker, setTopicReopen, getTeacherGroupIds, effectiveTopicDeadline, setTopicDeadline, findTopicMarkers, isControlExam } from "../services/teachingStore"
 import { listQuestions, isExamPassed, getExamViolationsSummary } from "../services/examStore"
-import { grantRetakesForContent, revokeRetakeGrant, getActiveGrantKeys, activeGrantSql } from "../services/retakeStore"
+import { grantRetakesForContent, revokeRetakeGrant, getActiveGrantExpiries, activeGrantSql } from "../services/retakeStore"
 import {
   reopenWindow,
   roundStillOpen,
@@ -2813,7 +2813,7 @@ router.get("/oraliq/:id/students", requirePermission("retake", "view"), async (r
   for (const s of submissions) if (!people.has(s.studentUserId)) people.set(s.studentUserId, s.studentFullName)
   const ids = [...people.keys()]
   const [grants, cells, miScores, requests] = await Promise.all([
-    getActiveGrantKeys([exam.id]),
+    getActiveGrantExpiries(exam.id),
     computePeriodCells(exam.groupId, exam.subjectName, allContent, ids),
     isMi ? computeMiScores(allContent, ids) : Promise.resolve(null),
     isScoredControl(exam) ? listReopenRequestsForContent(exam.id) : Promise.resolve([]),
@@ -2838,7 +2838,8 @@ router.get("/oraliq/:id/students", requirePermission("retake", "view"), async (r
       attemptsUsed: sub?.attemptsUsed ?? 0,
       submittedAt: sub?.submittedAt ?? null,
       passed: sub ? isExamPassed(sub.grade, exam.maxScore) : false,
-      retakeGranted: grants.has(`${exam.id}:${userId}`),
+      retakeGranted: grants.has(userId),
+      retakeUntil: grants.get(userId) ?? null,
       reopenPending: pendingIds.has(userId),
       // Jurnaldagi qiymat (foiz) va manbasi — qo'lda yozilgan bo'lishi ham mumkin
       journalPct: cell?.pct ?? null,
@@ -2894,14 +2895,17 @@ router.post("/content/:id/retake-grants", requirePermission("retake", "create"),
   // imkoniyati sarflanmaydi.
   const scored = isScoredControl(content)
   let expiresAt: Date | null = null
+  // Yakuniy va oddiy testda muddat ixtiyoriy (Oraliqlar sahifasi doim yuboradi)
+  if (body.retakeUntil != null || (scored && content.status === "closed")) {
+    const until = parseRetakeUntil(body.retakeUntil)
+    if (typeof until === "string") { res.status(400).json({ success: false, message: until }); return }
+    expiresAt = until
+  }
   if (scored) {
     if (content.status !== "closed") {
       res.status(409).json({ success: false, message: "Nazorat muddati hali tugamagan — qayta ochish shart emas" })
       return
     }
-    const until = parseRetakeUntil(body.retakeUntil)
-    if (typeof until === "string") { res.status(400).json({ success: false, message: until }); return }
-    expiresAt = until
     // O'qituvchi so'rovida turganlar so'rovni tasdiqlash orqali ochiladi (ikki marta ochilmasin)
     const pending = new Set((await listReopenRequestsForContent(content.id))
       .filter((r) => r.status === "pending").flatMap((r) => r.students.map((s) => s.userId)))
