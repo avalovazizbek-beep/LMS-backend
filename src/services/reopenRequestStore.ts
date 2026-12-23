@@ -9,13 +9,14 @@ import { pool, fromMysqlDate, toMysqlDate } from "./db"
  *    talabalarni belgilab so'rov yuboradi, admin tasdiqlaydi — shundagina
  *    o'sha talabalarga bir martalik ruxsat (lms_exam_retake_grants) yoziladi.
  *    Admin o'zi to'g'ridan-to'g'ri ochmaydi.
- *  - 5 kundan keyin nazorat "qizil": endi hech kim (admin ham) ocha olmaydi,
- *    javobsiz qolgan so'rovlar "muddati o'tdi" bo'ladi.
+ *  - 5 kundan keyin oddiy qayta ochish yopiladi, javobsiz qolgan so'rovlar
+ *    "muddati o'tdi" bo'ladi — keyin faqat 2-qayta topshirish.
  *  - 10 kundan keyin nazorat o'qituvchi sahifasida avtomatik "Arxiv"ga o'tadi
  *    (hech narsa o'chirilmaydi — faqat ro'yxat ajratiladi, frontendda).
  *
- * 2-qayta topshirish (2026-12-18): 5 kunlik oyna yopilgach, muddatdan keyin
- * 30 kungacha o'qituvchi o'sha nazoratning o'zida yana so'rov yuboradi
+ * 2-qayta topshirish (2026-12-18; 30 kunlik chegara 2026-12-23 da olib
+ * tashlandi): 5 kunlik oyna yopilgach, istalgan vaqtda — Arxivdagi nazoratda
+ * ham — o'qituvchi o'sha nazoratning o'zida yana so'rov yuboradi
  * (yangi nazorat yaratilmaydi). Admin tasdiqlaganda ruxsat qachongacha
  * amal qilishini o'zi qo'yadi. Har talabaga bir nazorat bo'yicha bir marta.
  * Guruh muddati baribir o'zgartirilmaydi.
@@ -23,7 +24,6 @@ import { pool, fromMysqlDate, toMysqlDate } from "./db"
 
 export const REOPEN_WINDOW_DAYS = 5
 export const ARCHIVE_AFTER_DAYS = 10
-export const SECOND_RETAKE_DAYS = 30
 /** Admin 2-qayta topshirish ruxsatiga qo'yadigan muddat: tasdiqlashdan
     keyin ko'pi bilan shuncha kun */
 export const SECOND_RETAKE_MAX_OPEN_DAYS = 30
@@ -38,38 +38,33 @@ export interface ReopenWindow {
   closesAt: string | null
   /** Shu paytdan keyin o'qituvchi sahifasida "Arxiv"da (muddat + 10 kun) */
   archiveAt: string | null
-  /** Shu paytgacha 2-qayta topshirishni so'rash mumkin (muddat + 30 kun) */
-  secondClosesAt: string | null
   /** Muddat o'tganmi */
   ended: boolean
   /** Qayta ochish mumkinmi (so'rov yuborish va tasdiqlash) */
   open: boolean
-  /** 5 kunlik oyna yopilgan, lekin 2-qayta topshirish hali mumkin */
+  /** 5 kunlik oyna yopilgan — 2-qayta topshirish mumkin (muddat cheklovisiz) */
   secondOpen: boolean
-  /** Hozir qaysi bosqichda so'rash mumkin: 1, 2 yoki hech qaysi (null) */
-  round: ReopenRound | null
+  /** Hozir qaysi bosqichda so'raladi */
+  round: ReopenRound
   archived: boolean
 }
 
 export function reopenWindow(deadline: string | null, now = Date.now()): ReopenWindow {
   const d = deadline ? new Date(deadline).getTime() : NaN
   if (!Number.isFinite(d)) {
-    return { deadline: null, closesAt: null, archiveAt: null, secondClosesAt: null, ended: false, open: true, secondOpen: false, round: 1, archived: false }
+    return { deadline: null, closesAt: null, archiveAt: null, ended: false, open: true, secondOpen: false, round: 1, archived: false }
   }
   const closes = d + REOPEN_WINDOW_DAYS * DAY_MS
   const archive = d + ARCHIVE_AFTER_DAYS * DAY_MS
-  const second = d + SECOND_RETAKE_DAYS * DAY_MS
   const open = now <= closes
-  const secondOpen = !open && now <= second
   return {
     deadline: new Date(d).toISOString(),
     closesAt: new Date(closes).toISOString(),
     archiveAt: new Date(archive).toISOString(),
-    secondClosesAt: new Date(second).toISOString(),
     ended: now > d,
     open,
-    secondOpen,
-    round: open ? 1 : secondOpen ? 2 : null,
+    secondOpen: !open,
+    round: open ? 1 : 2,
     archived: now > archive,
   }
 }
@@ -100,7 +95,7 @@ export interface ReopenRequest {
   reviewedAt: string | null
   grantedCount: number
   createdAt: string
-  /** 1 — oddiy qayta ochish (5 kun ichida), 2 — 2-qayta topshirish (30 kungacha) */
+  /** 1 — oddiy qayta ochish (5 kun ichida), 2 — 2-qayta topshirish (undan keyin) */
   round: ReopenRound
   /** 2-qayta topshirish tasdiqlanganda: ruxsat shu paytgacha amal qiladi */
   retakeUntil: string | null
@@ -172,7 +167,7 @@ const SELECT = `
   JOIN lms_teacher_content tc ON tc.id = r.content_id
   LEFT JOIN lms_groups g ON g.id = tc.group_id`
 
-/** Bosqichi yopilgan (1-bosqich: muddat + 5 kun, 2-bosqich: muddat + 30 kun)
+/** Bosqichi yopilgan (1-bosqich: muddat + 5 kun; 2-bosqich yopilmaydi)
     javobsiz so'rovlarni "expired" qiladi. Ro'yxat/tasdiqlashdan oldin
     chaqiriladi — alohida jadval-ishchi kerak emas. */
 export async function expireStaleReopenRequests(): Promise<void> {

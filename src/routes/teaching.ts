@@ -139,7 +139,6 @@ import { getActiveRetakeGrant, getActiveGrantKeys, getMyActiveGrants, secondReta
 import {
   reopenWindow,
   REOPEN_WINDOW_DAYS,
-  SECOND_RETAKE_DAYS,
   listReopenRequestsForContent,
   listReopenRequestsForTeacher,
   createReopenRequest,
@@ -2411,16 +2410,13 @@ router.put("/content/:id", async (req: AuthRequest, res: Response): Promise<void
   }
   // Oraliq / mustaqil ish: muddatdan keyin 5 kun o'tgach qayta ochib bo'lmaydi —
   // muddatni o'zgartirish ham (u nazoratni butun guruhga qayta ochib yuborardi).
-  // 30 kungacha faqat belgilangan talabalarga — «2-qayta topshirish» so'rovi orqali.
+  // Undan keyin faqat belgilangan talabalarga — «2-qayta topshirish» so'rovi orqali.
   if ((isOraliqItem(existing) || isMustaqilControlItem(existing)) && requestedDeadline && isValidDate(requestedDeadline) &&
       existing.deadline && Math.abs(new Date(requestedDeadline).getTime() - new Date(existing.deadline).getTime()) > 60_000 &&
       !reopenWindow(existing.deadline).open) {
-    const second = reopenWindow(existing.deadline).secondOpen
     res.status(403).json({
       success: false,
-      message: second
-        ? `Nazorat muddatidan keyin ${REOPEN_WINDOW_DAYS} kun o'tdi — muddatni o'zgartirib bo'lmaydi. Kelmagan talabalarni Imtihonlar ro'yxatidagi «2-qayta topshirish» tugmasi orqali oching (admin tasdiqlaydi)`
-        : `Qayta ochish muddati tugagan: nazorat muddatidan keyin ${REOPEN_WINDOW_DAYS} kun o'tdi, muddatni o'zgartirib bo'lmaydi`,
+      message: `Nazorat muddatidan keyin ${REOPEN_WINDOW_DAYS} kun o'tdi — muddatni o'zgartirib bo'lmaydi. Kelmagan talabalarni Imtihonlar ro'yxatidagi «2-qayta topshirish» tugmasi orqali oching (admin tasdiqlaydi)`,
     })
     return
   }
@@ -2909,7 +2905,7 @@ router.post("/content/:id/retake-grants", async (req: AuthRequest, res: Response
 /* ── Oraliq nazorat / mustaqil ishni qayta ochish so'rovi (2026-11-27) ──
    Muddat tugagach 5 kun ichida o'qituvchi talabalarni belgilab so'rov
    yuboradi, admin tasdiqlasa o'shalarga bir martalik ruxsat beriladi.
-   5 kundan keyin qayta ochib bo'lmaydi. ─────────────────────────────── */
+   5 kundan keyin — 2-qayta topshirish. ─────────────────────────────── */
 async function ownReopenableContent(req: AuthRequest, res: Response): Promise<TeacherContentRecord | null> {
   if (req.user?.role !== "employee") {
     res.status(403).json({ success: false, message: "Faqat o'qituvchi uchun" })
@@ -2955,7 +2951,7 @@ async function reopenStudentRows(content: TeacherContentRecord, pendingIds: Set<
       retakeGranted,
       pending,
       secondRetakeUsed,
-      eligible: round !== null && !passed && !retakeGranted && !pending && !(round === 2 && secondRetakeUsed),
+      eligible: !passed && !retakeGranted && !pending && !(round === 2 && secondRetakeUsed),
     }
   }))
 }
@@ -2978,22 +2974,17 @@ router.get("/content/:id/reopen", async (req: AuthRequest, res: Response): Promi
   const students = await reopenStudentRows(content, pendingIds)
   res.json({
     success: true,
-    data: { window: reopenWindow(content.deadline), windowDays: REOPEN_WINDOW_DAYS, secondDays: SECOND_RETAKE_DAYS, students, requests },
+    data: { window: reopenWindow(content.deadline), windowDays: REOPEN_WINDOW_DAYS, students, requests },
   })
 })
 
 /* ── POST /content/:id/reopen-requests — adminga so'rov. Muddatdan keyin
-   5 kun ichida — oddiy qayta ochish, 30 kungacha — 2-qayta topshirish
+   5 kun ichida — oddiy qayta ochish, keyin istalgan vaqtda — 2-qayta topshirish
    (bosqich server tomonda vaqtga qarab aniqlanadi) ─────────────────── */
 router.post("/content/:id/reopen-requests", async (req: AuthRequest, res: Response): Promise<void> => {
   const content = await ownReopenableContent(req, res)
   if (!content) return
-  const window = reopenWindow(content.deadline)
-  const round = window.round
-  if (round === null) {
-    res.status(403).json({ success: false, message: `Qayta topshirish muddati tugagan: nazorat muddatidan keyin ${SECOND_RETAKE_DAYS} kun o'tdi` })
-    return
-  }
+  const round = reopenWindow(content.deadline).round
   const body = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {}
   const reason = textValue(body.reason).slice(0, 1000)
   const ids = Array.isArray(body.studentUserIds)

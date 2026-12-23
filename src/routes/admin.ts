@@ -13,7 +13,6 @@ import {
   reopenWindow,
   roundStillOpen,
   REOPEN_WINDOW_DAYS,
-  SECOND_RETAKE_DAYS,
   SECOND_RETAKE_MAX_OPEN_DAYS,
   REOPEN_STATUSES,
   type ReopenStatus,
@@ -2901,13 +2900,13 @@ router.get("/reopen-requests", requirePermission("retake", "view"), async (req: 
   const raw = typeof req.query.status === "string" ? req.query.status : "pending"
   const status: ReopenStatus | "all" = raw === "all" ? "all" : REOPEN_STATUSES.find((s) => s === raw) ?? "pending"
   const [data, pendingCount] = await Promise.all([listReopenRequests(status), countPendingReopenRequests()])
-  res.json({ success: true, data, pendingCount, windowDays: REOPEN_WINDOW_DAYS, secondDays: SECOND_RETAKE_DAYS, secondMaxOpenDays: SECOND_RETAKE_MAX_OPEN_DAYS })
+  res.json({ success: true, data, pendingCount, windowDays: REOPEN_WINDOW_DAYS, secondMaxOpenDays: SECOND_RETAKE_MAX_OPEN_DAYS })
 })
 
 /* ── PATCH /api/admin/reopen-requests/:id — tasdiqlash / rad etish.
    Tasdiqlansa so'rovdagi talabalarga bir martalik ruxsat yoziladi
-   (o'tib bo'lganlar o'tkazib yuboriladi). Muddatdan keyin 5 kun o'tgan
-   bo'lsa tasdiqlab bo'lmaydi — so'rov "muddati o'tdi" bo'ladi. ── */
+   (o'tib bo'lganlar o'tkazib yuboriladi). Oddiy so'rov 5 kundan keyin
+   tasdiqlanmaydi (2-qayta topshirishda chegara yo'q) — so'rov "muddati o'tdi" bo'ladi. ── */
 router.patch("/reopen-requests/:id", requirePermission("retake", "create"), async (req: AuthRequest, res: Response): Promise<void> => {
   const id = Number(req.params.id)
   const body = (req.body ?? {}) as { action?: string; note?: string; retakeUntil?: string }
@@ -2939,7 +2938,7 @@ router.patch("/reopen-requests/:id", requirePermission("retake", "create"), asyn
       res.status(409).json({
         success: false,
         message: second
-          ? `2-qayta topshirish muddati tugagan: nazorat muddatidan keyin ${SECOND_RETAKE_DAYS} kun o'tdi`
+          ? "Nazorat muddati uzaytirilgan — o'qituvchi oddiy qayta ochish so'rovini yuborsin"
           : `Qayta ochish muddati tugagan: nazorat muddatidan keyin ${REOPEN_WINDOW_DAYS} kun o'tdi`,
       })
       return
