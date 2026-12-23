@@ -79,3 +79,46 @@ test("muddati tugamagan nazorat yoki faqat so'rovdagi talabalar — 409", async 
   assert.equal((await run({ deadline: Date.now() + DAY, ids: [1], until })).status, 409)
   assert.equal((await run({ deadline: ended, ids: [4], until, pending: [4] })).status, 409)
 })
+
+/** O'qituvchi so'rovini tasdiqlash: 1 — oddiy (5 kun ichida), 2 — 2-qayta topshirish */
+async function approve(round: 1 | 2, retakeUntil?: string) {
+  const deadline = sqlDate(Date.now() - (round === 1 ? 2 : 11) * DAY)
+  const grants: { round: number; expires: string }[] = []
+  const reqRow = {
+    id: 9, content_id: 7, teacher_user_id: 55, status: "pending", retake_round: round, group_id: 3, title: "MI", deadline,
+    created_at: sqlDate(Date.now()), students: JSON.stringify([{ userId: 1, fullName: "T" }]),
+  }
+  stubDb((sql, params) => {
+    if (/INSERT INTO lms_exam_retake_grants/.test(sql)) { grants.push({ round: Number(params[4]), expires: String(params[5]) }); return [] }
+    if (/FROM lms_exam_retake_grants g/.test(sql)) return grants.map((g) => ({ id: 1, content_id: 7, student_user_id: 1, status: "active", granted_at: deadline, retake_round: g.round, expires_at: g.expires }))
+    if (/UPDATE lms_reopen_requests/.test(sql)) return { affectedRows: 1 } as unknown as Record<string, unknown>[]
+    if (/FROM lms_reopen_requests/.test(sql)) return [reqRow]
+    if (/lms_permissions/.test(sql)) return [{ lms_role: "admin" }]
+    if (/FROM lms_teacher_content WHERE id/.test(sql)) {
+      return [{ id: 7, type: "assignment", control_type: "mustaqil", teacher_user_id: 55, group_id: 3, subject_name: "F", title: "MI", available_from: sqlDate(Date.now() - 20 * DAY), deadline, max_score: 5, created_at: deadline, updated_at: deadline }]
+    }
+    return []
+  })
+  const app = await startApp((a) => a.use("/api/admin", adminRoutes))
+  try {
+    const res = await fetch(`${app.base}/api/admin/reopen-requests/9`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token({ id: 1, role: "admin", hemisId: "999", username: "admin" })}` },
+      body: JSON.stringify({ action: "approve", retakeUntil }),
+    })
+    return { status: res.status, grants }
+  } finally { await app.close() }
+}
+
+test("so'rovni tasdiqlash: ikkala bosqichda ham ruxsat muddatli", async () => {
+  for (const round of [1, 2] as const) {
+    const r = await approve(round, until)
+    assert.equal(r.status, 200)
+    assert.equal(r.grants[0].round, round)
+    assert.match(r.grants[0].expires, /^\d{4}-/)
+    assert.equal((await approve(round, new Date(Date.now() - DAY).toISOString())).status, 400)
+  }
+  // Mobil ilova muddat yubormaydi: oddiy so'rov — 3 kun, 2-qayta — rad
+  assert.match((await approve(1)).grants[0].expires, /^\d{4}-/)
+  assert.equal((await approve(2)).status, 400)
+})

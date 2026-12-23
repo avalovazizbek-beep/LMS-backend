@@ -2997,8 +2997,11 @@ router.patch("/reopen-requests/:id", requirePermission("retake", "create"), asyn
       })
       return
     }
-    // 2-qayta topshirish: ruxsat qachongacha amal qilishini admin o'zi qo'yadi
-    if (second) {
+    // Ruxsat qachongacha amal qilishini admin o'zi qo'yadi (ikkala bosqichda).
+    // Mobil ilovaning hozirgi versiyasi muddat yubormaydi — oddiy so'rovda 3 kun.
+    if (!second && body.retakeUntil == null) {
+      retakeUntil = new Date(Date.now() + 3 * 24 * 60 * 60_000)
+    } else {
       const until = parseRetakeUntil(body.retakeUntil)
       if (typeof until === "string") { res.status(400).json({ success: false, message: until }); return }
       retakeUntil = until
@@ -3009,7 +3012,7 @@ router.patch("/reopen-requests/:id", requirePermission("retake", "create"), asyn
       return
     }
     granted = await grantRetakesForContent(content, request.students.map((s) => s.userId), reviewer, request.reason,
-      second ? { round: 2, expiresAt: retakeUntil } : {})
+      { round: request.round, expiresAt: retakeUntil })
     await pool.query("UPDATE lms_reopen_requests SET granted_count = ? WHERE id = ?", [granted, id])
   } else if (!(await setReopenRequestStatus(id, "rejected", { note, reviewer }))) {
     res.status(409).json({ success: false, message: "So'rov allaqachon ko'rib chiqilgan" })

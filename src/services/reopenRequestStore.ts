@@ -98,7 +98,7 @@ export interface ReopenRequest {
   createdAt: string
   /** 1 — oddiy qayta ochish (5 kun ichida), 2 — 2-qayta topshirish (undan keyin) */
   round: ReopenRound
-  /** 2-qayta topshirish tasdiqlanganda: ruxsat shu paytgacha amal qiladi */
+  /** Tasdiqlanganda: ruxsat shu paytgacha amal qiladi */
   retakeUntil: string | null
   /** Nazorat haqida (ro'yxatlarda ko'rsatish uchun) */
   content: {
