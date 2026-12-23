@@ -2408,18 +2408,8 @@ router.put("/content/:id", async (req: AuthRequest, res: Response): Promise<void
     res.status(403).json({ success: false, message: "Mavzu muddati tugagan — test parametrlarini o'zgartirish uchun avval mavzu muddatini uzaytiring" })
     return
   }
-  // Oraliq / mustaqil ish: muddatdan keyin 5 kun o'tgach qayta ochib bo'lmaydi —
-  // muddatni o'zgartirish ham (u nazoratni butun guruhga qayta ochib yuborardi).
-  // Undan keyin faqat belgilangan talabalarga — «2-qayta topshirish» so'rovi orqali.
-  if ((isOraliqItem(existing) || isMustaqilControlItem(existing)) && requestedDeadline && isValidDate(requestedDeadline) &&
-      existing.deadline && Math.abs(new Date(requestedDeadline).getTime() - new Date(existing.deadline).getTime()) > 60_000 &&
-      !reopenWindow(existing.deadline).open) {
-    res.status(403).json({
-      success: false,
-      message: `Nazorat muddatidan keyin ${REOPEN_WINDOW_DAYS} kun o'tdi — muddatni o'zgartirib bo'lmaydi. Kelmagan talabalarni Imtihonlar ro'yxatidagi «2-qayta topshirish» tugmasi orqali oching (admin tasdiqlaydi)`,
-    })
-    return
-  }
+  // Oraliq / mustaqil ish muddatini o'qituvchi istalgan vaqtda uzaytira oladi
+  // (Arxivda bo'lsa ham) — 5 kunlik taqiq 2026-12-23 da olib tashlandi
   const isTopicMarker = existing.type === "mavzu" && existing.kind === "topic"
 
   if (typeof body.title === "string" && body.title.trim()) patch.title = body.title

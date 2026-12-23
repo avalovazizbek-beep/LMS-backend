@@ -19,7 +19,7 @@ import { pool, fromMysqlDate, toMysqlDate } from "./db"
  * ham — o'qituvchi o'sha nazoratning o'zida yana so'rov yuboradi
  * (yangi nazorat yaratilmaydi). Admin tasdiqlaganda ruxsat qachongacha
  * amal qilishini o'zi qo'yadi. Har talabaga bir nazorat bo'yicha bir marta.
- * Guruh muddati baribir o'zgartirilmaydi.
+ * Butun guruhga ochish kerak bo'lsa, o'qituvchi muddatni o'zi uzaytiradi (2026-12-23).
  */
 
 export const REOPEN_WINDOW_DAYS = 5
